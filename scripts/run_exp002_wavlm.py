@@ -332,6 +332,8 @@ def eval_gpu_windows(
             bx, ba, bb = gather_gpu_batch(eeg_bank, audio_bank, gids[sl], aids[sl], bids[sl], starts[sl], t_off)
             if mode == "zero_eeg":
                 bx = torch.zeros_like(bx)
+            elif mode == "swap_ab":
+                ba, bb = bb, ba
             elif mode == "shuffled_eeg_time":
                 perm_t = torch.randperm(bx.shape[-1], generator=gen, device=device)
                 bx = bx[..., perm_t]
@@ -406,11 +408,11 @@ def run_montage_loso(
     wav_to_id: Dict[str, int],
     eeg_model: str,
     loss_type: str,
-    file_disjoint: bool,
-    held_out_stories: Tuple[str, ...],
+    split_mode: str,
     epochs: int,
     batch_size: int,
     device: torch.device,
+    run_subjects: Set[str] = None,
 ) -> pd.DataFrame:
     subjects = sorted(subj_trials.keys(), key=lambda s: int(s[1:]))
     all_trials_flat = [tr for s in subjects for tr in subj_trials[s]]
@@ -440,13 +442,23 @@ def run_montage_loso(
     rows = []
 
     for fi, te_subj in enumerate(subjects):
+        if run_subjects and te_subj not in run_subjects:
+            continue
         t_fold = time.time()
         torch.manual_seed(44 + fi)
         np.random.seed(44 + fi)
 
-        if file_disjoint:
-            te_list = [t for t in indexed_subj_trials[te_subj] if any(st in t["fa"] or st in t["fb"] for st in held_out_stories)]
+        if split_mode == "file_disjoint_story56":
+            held = ("story5", "story6")
+            te_list = [t for t in indexed_subj_trials[te_subj] if any(st in t["fa"] or st in t["fb"] for st in held)]
             test_wavs: Set[str] = {t["fa"] for t in te_list} | {t["fb"] for t in te_list}
+        elif split_mode == "symmetric_file_disjoint":
+            held = ("story1", "story4")
+            te_list = [
+                t for t in indexed_subj_trials[te_subj]
+                if any(st in t["fa"] for st in held) and any(st in t["fb"] for st in held)
+            ]
+            test_wavs = {t["fa"] for t in te_list} | {t["fb"] for t in te_list}
         else:
             te_list = indexed_subj_trials[te_subj]
             test_wavs = set()
@@ -464,9 +476,18 @@ def run_montage_loso(
             for k in idx[n_val:]:
                 tr_list.append(cand[k])
 
-        if file_disjoint:
-            tr_wavs = {t["fa"] for t in tr_list} | {t["fb"] for t in tr_list} | {t["fa"] for t in va_list} | {t["fb"] for t in va_list}
+        tr_wavs = {t["fa"] for t in tr_list} | {t["fb"] for t in tr_list} | {t["fa"] for t in va_list} | {t["fb"] for t in va_list}
+        if split_mode != "standard_loso":
             assert tr_wavs.isdisjoint(test_wavs), f"File leakage detected in {te_subj}!"
+
+        n_unseen_a = sum(t["fa"] not in tr_wavs for t in te_list)
+        n_unseen_b = sum(t["fb"] not in tr_wavs for t in te_list)
+        n_mar_a = sum("marianne" in t["fa"] for t in te_list)
+        print(
+            f"  [SPLIT {te_subj}] mode={split_mode} | te_trials={len(te_list)} (unseen_wavA={n_unseen_a}/{len(te_list)}, "
+            f"unseen_wavB={n_unseen_b}/{len(te_list)}, marianne_wavA={n_mar_a}/{len(te_list)}) | "
+            f"tr_trials={len(tr_list)} | va_trials={len(va_list)}"
+        )
 
         gids_tr, aids_tr, bids_tr, starts_tr = build_window_tensors(tr_list, 5 * 64, 2 * 64, device)
         n_chunks = len(gids_tr)
@@ -514,12 +535,13 @@ def run_montage_loso(
         mismatch = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="mismatched_trial", seed=44 + fi)
         perm_ch = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="permuted_channels", seed=44 + fi)
         zero_eeg = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="zero_eeg", seed=44 + fi)
+        swap_ab = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="swap_ab", seed=44 + fi)
 
         dt = time.time() - t_fold
         print(
             f"  [{montage_name}] {te_subj:3s} ({dt:4.1f}s): 2s={acc_2s*100:5.2f}% | 5s={acc_5s*100:5.2f}% | "
             f"10s={acc_10s*100:5.2f}% (accum1s={accum[10]*100:5.2f}%) | 20s={acc_20s*100:5.2f}% | "
-            f"shufEEG={shuf_eeg*100:5.2f}% | mismatch={mismatch*100:5.2f}% | zeroEEG={zero_eeg*100:5.2f}%"
+            f"shufEEG={shuf_eeg*100:5.2f}% | mismatch={mismatch*100:5.2f}% | zeroEEG={zero_eeg*100:5.2f}% | swapAB={swap_ab*100:5.2f}%"
         )
         rows.append({
             "subject": te_subj,
@@ -536,6 +558,10 @@ def run_montage_loso(
             "mismatched_trial_10s": mismatch,
             "permuted_ch_10s": perm_ch,
             "zero_eeg_10s": zero_eeg,
+            "swap_ab_10s": swap_ab,
+            "unseen_wavA_frac": n_unseen_a / max(len(te_list), 1),
+            "unseen_wavB_frac": n_unseen_b / max(len(te_list), 1),
+            "marianne_wavA_frac": n_mar_a / max(len(te_list), 1),
             "n_test_trials": len(te_list),
             "n_train_chunks": n_chunks,
         })
@@ -554,11 +580,11 @@ def main():
     parser.add_argument("--mapping-path", type=Path, default=AUDIO_MAPPING_PATH)
     parser.add_argument("--eeg-model", type=str, default="msca", choices=["msca", "eegnet"])
     parser.add_argument("--loss", type=str, default="infonce", choices=["infonce", "contrastive"])
-    parser.add_argument("--file-disjoint", action="store_true", default=True)
-    parser.add_argument("--no-file-disjoint", action="store_false", dest="file_disjoint")
+    parser.add_argument("--split-mode", type=str, default="symmetric_file_disjoint", choices=["file_disjoint_story56", "symmetric_file_disjoint", "standard_loso"])
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--max-subjects", type=int, default=None)
+    parser.add_argument("--subjects", type=str, nargs="+", default=None, help="Optional subset of subjects to evaluate (e.g. S1)")
+    parser.add_argument("--montages", type=str, nargs="+", default=None, choices=["hist_exp002_8ch", "near_ear_expanded_8ch", "target_6ch"])
     args = parser.parse_args()
 
     t_start = time.time()
@@ -567,13 +593,11 @@ def main():
         torch.backends.cudnn.benchmark = True
         print(f"[GPU] Using {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory / 1e9:.2f} GB VRAM)")
 
-    tag = f"{args.eeg_model}_{args.loss}_{'filedisjoint' if args.file_disjoint else 'alltrials'}"
+    tag = f"{args.eeg_model}_{args.loss}_{args.split_mode}"
     out_dir = args.output_root / "exp002_wavlm_reproduction" / tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
     eeg_files = discover_dtu_subjects(args.eeg_root)
-    if args.max_subjects:
-        eeg_files = eeg_files[:args.max_subjects]
     mapping = load_audio_mapping(args.mapping_path)
     audio_idx = index_audio_files(args.audio_root)
 
@@ -588,11 +612,12 @@ def main():
     del audio_dict
     gc.collect()
 
-    montages = {
+    all_montages = {
         "hist_exp002_8ch": HISTORICAL_EXP002_8CH,
         "near_ear_expanded_8ch": REFERENCE_8CH_EXPANDED,
         "target_6ch": TARGET_CHANNELS,
     }
+    montages = {k: all_montages[k] for k in args.montages} if args.montages else all_montages
     data_by_m: Dict[str, Dict[str, List[Dict]]] = {m: {} for m in montages}
 
     def _prep(mp: Path):
@@ -632,39 +657,44 @@ def main():
     metric_cols = [
         "acc_2s", "acc_5s", "acc_10s", "acc_10s_pearson", "acc_10s_accum1s",
         "acc_20s", "acc_20s_accum1s", "shuf_eeg_10s", "shuf_aud_10s",
-        "mismatched_trial_10s", "permuted_ch_10s", "zero_eeg_10s",
+        "mismatched_trial_10s", "permuted_ch_10s", "zero_eeg_10s", "swap_ab_10s",
     ]
     summary = {
         "config": {
             "eeg_model": args.eeg_model,
             "loss": args.loss,
-            "file_disjoint": args.file_disjoint,
+            "split_mode": args.split_mode,
             "epochs": args.epochs,
             "batch_size": args.batch_size,
+            "subjects": args.subjects,
             "montage_channels": montages,
         },
         "montages": {},
         "paired_comparisons": {},
     }
 
+    run_subj_set = {s.upper() for s in args.subjects} if args.subjects else None
     for m in montages:
-        print(f"\n=== EXP-002 WavLM LOSO ({args.eeg_model.upper()}, {args.loss}, file_disjoint={args.file_disjoint}): {m} ===")
+        print(f"\n=== EXP-002 WavLM LOSO ({args.eeg_model.upper()}, {args.loss}, split={args.split_mode}): {m} ===")
         df = run_montage_loso(
             m, data_by_m[m], audio_bank, wav_to_id,
-            args.eeg_model, args.loss, args.file_disjoint, ("story5", "story6"),
-            args.epochs, args.batch_size, device,
+            args.eeg_model, args.loss, args.split_mode,
+            args.epochs, args.batch_size, device, run_subjects=run_subj_set,
         )
         df.to_csv(out_dir / f"wavlm_{m}_results.csv", index=False)
         dfs[m] = df
         summary["montages"][m] = {col: subject_summary_stats(df[col].tolist()) for col in metric_cols}
 
-    for col in ["acc_2s", "acc_5s", "acc_10s", "acc_10s_accum1s", "acc_20s", "acc_20s_accum1s"]:
-        summary["paired_comparisons"][f"6ch_vs_hist8ch_{col}"] = paired_montage_comparison(
-            dfs["target_6ch"][col].tolist(), dfs["hist_exp002_8ch"][col].tolist()
-        )
-        summary["paired_comparisons"][f"6ch_vs_expanded8ch_{col}"] = paired_montage_comparison(
-            dfs["target_6ch"][col].tolist(), dfs["near_ear_expanded_8ch"][col].tolist()
-        )
+    if "target_6ch" in dfs and "hist_exp002_8ch" in dfs:
+        for col in ["acc_2s", "acc_5s", "acc_10s", "acc_10s_accum1s", "acc_20s", "acc_20s_accum1s"]:
+            summary["paired_comparisons"][f"6ch_vs_hist8ch_{col}"] = paired_montage_comparison(
+                dfs["target_6ch"][col].tolist(), dfs["hist_exp002_8ch"][col].tolist()
+            )
+    if "target_6ch" in dfs and "near_ear_expanded_8ch" in dfs:
+        for col in ["acc_2s", "acc_5s", "acc_10s", "acc_10s_accum1s", "acc_20s", "acc_20s_accum1s"]:
+            summary["paired_comparisons"][f"6ch_vs_expanded8ch_{col}"] = paired_montage_comparison(
+                dfs["target_6ch"][col].tolist(), dfs["near_ear_expanded_8ch"][col].tolist()
+            )
 
     (out_dir / "exp002_wavlm_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -681,10 +711,12 @@ def main():
             f"10s_accum={a10_acc['mean_acc']*100:.2f}% | 20s={a20['mean_acc']*100:.2f}% | "
             f"ShufEEG={sh['mean_acc']*100:.2f}% | Mismatch={mm['mean_acc']*100:.2f}% | ZeroEEG={ze['mean_acc']*100:.2f}%"
         )
-    p_hist = summary["paired_comparisons"]["6ch_vs_hist8ch_acc_10s"]
-    p_exp = summary["paired_comparisons"]["6ch_vs_expanded8ch_acc_10s"]
-    print(f"  Paired 6ch vs Hist-EXP002-8ch (10s): Delta = {p_hist['mean_delta_6_minus_8']*100:+.2f} pp (paired p = {p_hist['paired_p']:.4g}, Wilcoxon p = {p_hist['wilcoxon_p']:.4g})")
-    print(f"  Paired 6ch vs Expanded-8ch    (10s): Delta = {p_exp['mean_delta_6_minus_8']*100:+.2f} pp (paired p = {p_exp['paired_p']:.4g}, Wilcoxon p = {p_exp['wilcoxon_p']:.4g})")
+    if "6ch_vs_hist8ch_acc_10s" in summary["paired_comparisons"]:
+        p_hist = summary["paired_comparisons"]["6ch_vs_hist8ch_acc_10s"]
+        print(f"  Paired 6ch vs Hist-EXP002-8ch (10s): Delta = {p_hist['mean_delta_6_minus_8']*100:+.2f} pp (paired p = {p_hist['paired_p']:.4g}, Wilcoxon p = {p_hist['wilcoxon_p']:.4g})")
+    if "6ch_vs_expanded8ch_acc_10s" in summary["paired_comparisons"]:
+        p_exp = summary["paired_comparisons"]["6ch_vs_expanded8ch_acc_10s"]
+        print(f"  Paired 6ch vs Expanded-8ch    (10s): Delta = {p_exp['mean_delta_6_minus_8']*100:+.2f} pp (paired p = {p_exp['paired_p']:.4g}, Wilcoxon p = {p_exp['wilcoxon_p']:.4g})")
     print(f"  Saved full JSON & CSVs to: {out_dir}")
 
 
