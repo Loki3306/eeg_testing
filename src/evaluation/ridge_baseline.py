@@ -96,7 +96,8 @@ def evaluate_loso_ridge(
                 n_w = len(yhat) // win_val
                 for wi in range(n_w):
                     sl = slice(wi * win_val, (wi + 1) * win_val)
-                    correct += int(_pearson(yhat[sl], tr["env_att"][sl]) > _pearson(yhat[sl], tr["env_unatt"][sl]))
+                    ra, rb = _pearson(yhat[sl], tr["env_att"][sl]), _pearson(yhat[sl], tr["env_unatt"][sl])
+                    correct += 0.5 if ra == rb else float(ra > rb)
                     total += 1
             val_acc = correct / max(total, 1)
             if val_acc > best_val_acc:
@@ -123,12 +124,13 @@ def evaluate_loso_ridge(
                         "margin": ra_full - rb_full,
                         "correct_full_trial": int(ra_full > rb_full),
                     })
-                trial_correct += int(ra_full > rb_full)
+                trial_correct += 0.5 if ra_full == rb_full else float(ra_full > rb_full)
 
                 n_w = len(yhat) // w_smp
                 for wi in range(n_w):
                     sl = slice(wi * w_smp, (wi + 1) * w_smp)
-                    win_correct += int(_pearson(yhat[sl], tr["env_att"][sl]) > _pearson(yhat[sl], tr["env_unatt"][sl]))
+                    ra_w, rb_w = _pearson(yhat[sl], tr["env_att"][sl]), _pearson(yhat[sl], tr["env_unatt"][sl])
+                    win_correct += 0.5 if ra_w == rb_w else float(ra_w > rb_w)
                     win_total += 1
 
             win_results[f"acc_{w_sec:.0f}s"] = win_correct / max(win_total, 1)
