@@ -1,0 +1,48 @@
+# Python / Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+.env.*
+*.pem
+*.key
+*.token
+kaggle.json
+secrets/
+
+# Raw / Processed Datasets & Large Artifacts (NEVER commit datasets or checkpoints)
+*.mat
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.pkl
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.xls
+*.xlsx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# Output directories
+eeg_testing_outputs/
+outputs/
+checkpoints/
+logs/
+reports/*
+!reports/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db
