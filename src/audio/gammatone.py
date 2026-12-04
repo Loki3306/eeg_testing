@@ -1,9 +1,10 @@
-"""Cochlear 8-Band ERB Gammatone + Broadband + Causal Onset Feature Extractor (matches DTU 17-ch audio)."""
+"""Cochlear 8-Band ERB Gammatone + Broadband + Causal Onset Feature Extractor (Parallelized for Kaggle CPU)."""
 
 import math
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Iterable
 import numpy as np
+from joblib import Parallel, delayed
 from scipy import signal
 from scipy.io import wavfile
 
@@ -46,10 +47,7 @@ def extract_gammatone_8band(
 
 
 def extract_17ch_speech_features(env_8: np.ndarray, audio_lowpass_hz: float = 8.0, fs: float = 64.0) -> np.ndarray:
-    """
-    Applies causal 8 Hz lowpass + z-score to 8 Gammatone bands, computes 8 half-wave rectified
-    acoustic onsets, and prepends Channel 0 broadband envelope -> (17, T).
-    """
+    """Extracts 17-ch speech tensor: [1 broadband, 8 subbands, 8 half-wave rectified onsets] -> (17, T)."""
     sos = signal.butter(2, audio_lowpass_hz / (fs / 2.0), btype="low", output="sos")
     ya_c = signal.sosfilt(sos, env_8, axis=-1).astype(np.float32)
     ya_c = (ya_c - ya_c.mean(axis=-1, keepdims=True)) / (ya_c.std(axis=-1, keepdims=True) + 1e-12)
@@ -68,3 +66,32 @@ def extract_broadband_envelope(env_8: np.ndarray, audio_lowpass_hz: float = 8.0,
     bb_lp = signal.sosfilt(sos, bb)
     bb_lp = (bb_lp - np.mean(bb_lp)) / (np.std(bb_lp) + 1e-12)
     return bb_lp.astype(np.float32)
+
+
+def precompute_audio_cache_parallel(
+    wav_paths: Iterable[Path],
+    cache_dir: Path,
+    mode: str = "broadband",
+    audio_lowpass_hz: float = 8.0,
+    target_fs: int = 64,
+    n_jobs: int = -1,
+) -> Dict[str, np.ndarray]:
+    """
+    Parallelizes Gammatone extraction across all CPU cores and caches .npy files under /kaggle/working.
+    mode: 'broadband' -> *_bb64.npy or '17ch' -> *_17ch.npy
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    suffix = "_bb64.npy" if mode == "broadband" else "_17ch.npy"
+    unique_paths = sorted({p.resolve(): p for p in wav_paths if p is not None}.values(), key=lambda x: x.name.lower())
+
+    def _worker(wp: Path):
+        out_p = cache_dir / f"{wp.stem}{suffix}"
+        if out_p.exists():
+            return wp.name.lower(), np.load(out_p)
+        g8 = extract_gammatone_8band(wp, target_fs=target_fs)
+        feat = extract_broadband_envelope(g8, audio_lowpass_hz, target_fs) if mode == "broadband" else extract_17ch_speech_features(g8, audio_lowpass_hz, target_fs)
+        np.save(out_p, feat)
+        return wp.name.lower(), feat
+
+    results = Parallel(n_jobs=n_jobs, prefer="threads")(delayed(_worker)(wp) for wp in unique_paths)
+    return dict(results)

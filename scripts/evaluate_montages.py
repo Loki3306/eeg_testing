@@ -1,9 +1,6 @@
 """
 Stage A6: Direct Six-Channel vs. Eight-Channel Montage Comparison on Identical DTU Splits.
-Evaluates:
-  1. target_6ch: [FT7, T7, TP7, FT8, T8, TP8]
-  2. near_ear_expanded_8ch: [T7, T8, TP7, TP8, CP5, CP6, FC5, FC6]
-  3. near_ear_strict_8ch: [FT7, FT8, T7, T8, TP7, TP8, P7, P8]
+Loads each raw subject ONCE and evaluates all three montages in parallel.
 """
 
 import argparse
@@ -19,7 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 from configs.dataset_config import DTU_EEG_ROOT, DTU_AUDIO_ROOT, OUTPUT_ROOT, AUDIO_MAPPING_PATH, TARGET_FS_HZ
 from configs.montage_config import TARGET_CHANNELS, REFERENCE_8CH_EXPANDED, REFERENCE_8CH_STRICT
 from configs.experiment_config import StageAConfig
-from scripts.run_smoke_test import prepare_montage_dataset
+from scripts.run_smoke_test import prepare_multi_montage_datasets
 from src.evaluation.ridge_baseline import evaluate_loso_ridge
 from src.evaluation.metrics import subject_summary_stats, paired_montage_comparison
 
@@ -37,28 +34,30 @@ def main():
     out_dir = args.output_root / "montage_comparison"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    montages_to_run = [
-        ("target_6ch", TARGET_CHANNELS),
-        ("near_ear_expanded_8ch", REFERENCE_8CH_EXPANDED),
-        ("near_ear_strict_8ch", REFERENCE_8CH_STRICT),
-    ]
+    montage_map = {
+        "target_6ch": TARGET_CHANNELS,
+        "near_ear_expanded_8ch": REFERENCE_8CH_EXPANDED,
+        "near_ear_strict_8ch": REFERENCE_8CH_STRICT,
+    }
+    datasets, _ = prepare_multi_montage_datasets(
+        args.eeg_root, args.audio_root, args.mapping_path,
+        montage_map, cfg, args.output_root, max_subjects=args.max_subjects,
+    )
 
     all_subj = {}
-    for name, chs in montages_to_run:
-        print(f"\n=== Evaluating Montage: {name} {chs} ===")
-        st, _ = prepare_montage_dataset(
-            args.eeg_root, args.audio_root, args.mapping_path,
-            chs, cfg, args.output_root, max_subjects=args.max_subjects,
+    for name in montage_map:
+        print(f"\n=== Running Fast LOSO Ridge: {name} ===")
+        res = evaluate_loso_ridge(
+            datasets[name], cfg.ridge_alphas, cfg.eval_windows_sec,
+            fs_hz=TARGET_FS_HZ, max_lag_samples=16, n_jobs=cfg.n_jobs,
         )
-        res = evaluate_loso_ridge(st, cfg.ridge_alphas, cfg.eval_windows_sec, fs_hz=TARGET_FS_HZ, max_lag_samples=16)
         all_subj[name] = res["per_subject"]
 
-    # Build paired comparison table
     subjects = sorted(all_subj["target_6ch"].keys(), key=lambda s: int(s[1:]))
     comp_rows = []
     for s in subjects:
         row = {"subject": s}
-        for name, _ in montages_to_run:
+        for name in montage_map:
             for w in cfg.eval_windows_sec:
                 k = f"acc_{w:.0f}s"
                 row[f"{name}_{k}"] = all_subj[name][s][k]
@@ -80,8 +79,8 @@ def main():
         }
 
     (out_dir / "montage_comparison_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print("\n=== 6-CH vs 8-CH COMPARISON SUMMARY (5s Window) ===")
     s5 = summary["acc_5s"]
+    print("\n=== 6-CH vs 8-CH COMPARISON SUMMARY (5s Window) ===")
     print(f"  6-Ch Target:        {s5['target_6ch']['mean_acc']*100:.2f}%")
     print(f"  8-Ch Expanded Ref:  {s5['near_ear_expanded_8ch']['mean_acc']*100:.2f}% (Delta = {s5['paired_6ch_vs_expanded8']['mean_delta_6_minus_8']*100:+.2f} pp, p={s5['paired_6ch_vs_expanded8']['paired_p']:.4g})")
     print(f"  8-Ch Strict Ref:    {s5['near_ear_strict_8ch']['mean_acc']*100:.2f}% (Delta = {s5['paired_6ch_vs_strict8']['mean_delta_6_minus_8']*100:+.2f} pp, p={s5['paired_6ch_vs_strict8']['paired_p']:.4g})")
