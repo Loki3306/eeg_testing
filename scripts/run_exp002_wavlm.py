@@ -294,11 +294,14 @@ def eval_gpu_windows(
     mode: str = "true",
     metric: str = "cosine",
     seed: int = 44,
-) -> float:
+    return_records: bool = False,
+    subject: str = "",
+    montage: str = "",
+):
     model.eval()
     win_smp = win_sec * 64
     if not trials:
-        return 0.5
+        return (0.5, []) if return_records else 0.5
 
     # Trial-level mismatched audio permutation strictly within the held-out subject
     eval_trials = trials
@@ -307,6 +310,7 @@ def eval_gpu_windows(
         perm = rng_tr.permutation(len(trials))
         while np.any(perm == np.arange(len(trials))):
             perm = rng_tr.permutation(len(trials))
+        assert not np.any(perm == np.arange(len(trials))), "mismatched_trial must not self-match!"
         eval_trials = []
         for i, tr in enumerate(trials):
             other = trials[int(perm[i])]
@@ -314,29 +318,49 @@ def eval_gpu_windows(
                 "gid": tr["gid"],
                 "aid": other["aid"],
                 "bid": other["bid"],
+                "fa": other["fa"],
+                "fb": other["fb"],
+                "trial_index": tr.get("trial_index", i),
                 "min_len": min(tr["min_len"], other["min_len"]),
             })
 
     gids, aids, bids, starts = build_window_tensors(eval_trials, win_smp, win_smp, device)
     if len(gids) == 0:
-        return 0.5
+        return (0.5, []) if return_records else 0.5
+
+    win_meta = []
+    if return_records:
+        for ti, tr in enumerate(eval_trials):
+            L = tr["min_len"]
+            s, wi = 0, 0
+            while s + win_smp <= L:
+                win_meta.append((tr.get("trial_index", ti), wi, tr.get("fa", ""), tr.get("fb", "")))
+                s += win_smp
+                wi += 1
 
     t_off = torch.arange(win_smp, device=device).unsqueeze(0)
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
     correct, total = 0.0, 0
+    records = []
+    meta_idx = 0
     with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
         for i in range(0, len(gids), 256):
             sl = slice(i, i + 256)
             bx, ba, bb = gather_gpu_batch(eeg_bank, audio_bank, gids[sl], aids[sl], bids[sl], starts[sl], t_off)
             if mode == "zero_eeg":
                 bx = torch.zeros_like(bx)
+                assert torch.all(bx == 0), "zero_eeg failed: nonzero input!"
             elif mode == "swap_ab":
                 ba, bb = bb, ba
             elif mode == "shuffled_eeg_time":
+                bx_orig = bx.clone()
                 perm_t = torch.randperm(bx.shape[-1], generator=gen, device=device)
                 bx = bx[..., perm_t]
+                if bx.shape[-1] > 4 and bx_orig.abs().sum() > 0:
+                    assert not torch.equal(bx, bx_orig), "shuffled_eeg_time did not alter input!"
+                    assert torch.allclose(bx.mean(), bx_orig.mean(), atol=1e-4)
             elif mode == "shuffled_audio_time":
                 perm_t = torch.randperm(ba.shape[-1], generator=gen, device=device)
                 ba = ba[..., perm_t]
@@ -353,10 +377,40 @@ def eval_gpu_windows(
                 sa = F.cosine_similarity(ze.float(), za.float(), dim=1).mean(dim=1).cpu().numpy()
                 sb = F.cosine_similarity(ze.float(), zb.float(), dim=1).mean(dim=1).cpu().numpy()
 
-            for r1, r2 in zip(sa, sb):
-                correct += 0.5 if abs(float(r1) - float(r2)) < 1e-12 else float(r1 > r2)
+            ze_n = ze.float().norm(dim=1).mean(dim=1).cpu().numpy()
+            za_n = za.float().norm(dim=1).mean(dim=1).cpu().numpy()
+            zb_n = zb.float().norm(dim=1).mean(dim=1).cpu().numpy()
+
+            for k, (r1, r2) in enumerate(zip(sa, sb)):
+                f1, f2 = float(r1), float(r2)
+                is_tie = abs(f1 - f2) < 1e-12
+                c_val = 0.5 if is_tie else float(f1 > f2)
+                correct += c_val
                 total += 1
-    return correct / max(total, 1)
+                if return_records:
+                    t_idx, w_idx, fa_name, fb_name = win_meta[meta_idx]
+                    records.append({
+                        "subject": subject,
+                        "montage": montage,
+                        "mode": mode,
+                        "win_sec": win_sec,
+                        "trial_index": t_idx,
+                        "win_idx": w_idx,
+                        "fa": fa_name,
+                        "fb": fb_name,
+                        "sa": f1,
+                        "sb": f2,
+                        "diff": f1 - f2,
+                        "pred_attended": 1 if f1 > f2 else (0 if f2 > f1 else -1),
+                        "correct": c_val,
+                        "tie": int(is_tie),
+                        "ze_norm": float(ze_n[k]),
+                        "za_norm": float(za_n[k]),
+                        "zb_norm": float(zb_n[k]),
+                    })
+                    meta_idx += 1
+    acc = correct / max(total, 1)
+    return (acc, records) if return_records else acc
 
 
 @torch.no_grad()
@@ -413,6 +467,7 @@ def run_montage_loso(
     batch_size: int,
     device: torch.device,
     run_subjects: Set[str] = None,
+    pred_dir: Path = None,
 ) -> pd.DataFrame:
     subjects = sorted(subj_trials.keys(), key=lambda s: int(s[1:]))
     all_trials_flat = [tr for s in subjects for tr in subj_trials[s]]
@@ -525,17 +580,34 @@ def run_montage_loso(
         model.load_state_dict(best_w)
         acc_2s = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=2, device=device, mode="true", metric="cosine")
         acc_5s = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=5, device=device, mode="true", metric="cosine")
-        acc_10s = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="true", metric="cosine")
+        acc_10s, rec_true = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="true", metric="cosine", return_records=True, subject=te_subj, montage=montage_name)
         acc_10s_pearson = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="true", metric="pearson")
         acc_20s = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=20, device=device, mode="true", metric="cosine")
         accum = eval_1s_accumulated(model, eeg_bank, audio_bank, te_list, device=device, target_windows=(10, 20))
 
-        shuf_eeg = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="shuffled_eeg_time", seed=44 + fi)
-        shuf_aud = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="shuffled_audio_time", seed=44 + fi)
-        mismatch = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="mismatched_trial", seed=44 + fi)
-        perm_ch = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="permuted_channels", seed=44 + fi)
-        zero_eeg = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="zero_eeg", seed=44 + fi)
-        swap_ab = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="swap_ab", seed=44 + fi)
+        shuf_eeg, rec_shuf = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="shuffled_eeg_time", seed=44 + fi, return_records=True, subject=te_subj, montage=montage_name)
+        shuf_aud, rec_saud = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="shuffled_audio_time", seed=44 + fi, return_records=True, subject=te_subj, montage=montage_name)
+        mismatch, rec_mm = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="mismatched_trial", seed=44 + fi, return_records=True, subject=te_subj, montage=montage_name)
+        perm_ch, rec_pch = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="permuted_channels", seed=44 + fi, return_records=True, subject=te_subj, montage=montage_name)
+        zero_eeg, rec_zero = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="zero_eeg", seed=44 + fi, return_records=True, subject=te_subj, montage=montage_name)
+        swap_ab, rec_swap = eval_gpu_windows(model, eeg_bank, audio_bank, te_list, win_sec=10, device=device, mode="swap_ab", seed=44 + fi, return_records=True, subject=te_subj, montage=montage_name)
+
+        if pred_dir is not None:
+            pred_dir.mkdir(parents=True, exist_ok=True)
+            all_recs = rec_true + rec_shuf + rec_saud + rec_mm + rec_pch + rec_zero + rec_swap
+            pd.DataFrame(all_recs).to_csv(pred_dir / f"raw_predictions_{montage_name}_{te_subj}.csv", index=False)
+
+        def _bias_str(recs):
+            d = [r["diff"] for r in recs]
+            sa_m = float(np.mean([r["sa"] for r in recs]))
+            sb_m = float(np.mean([r["sb"] for r in recs]))
+            zn = float(np.mean([r["ze_norm"] for r in recs]))
+            return f"sa={sa_m:+.4f}, sb={sb_m:+.4f}, diff={np.mean(d):+.4f}, ||ze||={zn:.3f}"
+
+        print(f"    [BIAS {te_subj}] true:     {_bias_str(rec_true)}")
+        print(f"    [BIAS {te_subj}] zero_eeg: {_bias_str(rec_zero)}")
+        print(f"    [BIAS {te_subj}] shuf_eeg: {_bias_str(rec_shuf)}")
+        print(f"    [BIAS {te_subj}] mismatch: {_bias_str(rec_mm)}")
 
         dt = time.time() - t_fold
         print(
@@ -680,6 +752,7 @@ def main():
             m, data_by_m[m], audio_bank, wav_to_id,
             args.eeg_model, args.loss, args.split_mode,
             args.epochs, args.batch_size, device, run_subjects=run_subj_set,
+            pred_dir=out_dir / "raw_predictions",
         )
         df.to_csv(out_dir / f"wavlm_{m}_results.csv", index=False)
         dfs[m] = df
