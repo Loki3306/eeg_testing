@@ -1,4 +1,4 @@
-"""Cochlear 8-Band ERB Gammatone + Broadband + Causal Onset Feature Extractor (Parallelized for Kaggle CPU)."""
+"""Cochlear 8-Band ERB Gammatone + Broadband + Causal/Zero-Phase Envelope Extractor."""
 
 import math
 from pathlib import Path
@@ -59,11 +59,16 @@ def extract_17ch_speech_features(env_8: np.ndarray, audio_lowpass_hz: float = 8.
     return np.concatenate([bb, ya_c, onset], axis=0).astype(np.float32)
 
 
-def extract_broadband_envelope(env_8: np.ndarray, audio_lowpass_hz: float = 8.0, fs: float = 64.0) -> np.ndarray:
-    """1D broadband speech envelope at 64 Hz for classical Stage A Ridge Regression."""
+def extract_broadband_envelope(
+    env_8: np.ndarray,
+    audio_lowpass_hz: float = 8.0,
+    fs: float = 64.0,
+    zero_phase: bool = False,
+) -> np.ndarray:
+    """1D broadband speech envelope at 64 Hz (supports causal sosfilt or zero-phase sosfiltfilt)."""
     bb = np.mean(env_8, axis=0).astype(np.float64)
     sos = signal.butter(4, audio_lowpass_hz / (fs / 2.0), btype="low", output="sos")
-    bb_lp = signal.sosfilt(sos, bb)
+    bb_lp = signal.sosfiltfilt(sos, bb) if zero_phase else signal.sosfilt(sos, bb)
     bb_lp = (bb_lp - np.mean(bb_lp)) / (np.std(bb_lp) + 1e-12)
     return bb_lp.astype(np.float32)
 
@@ -78,10 +83,10 @@ def precompute_audio_cache_parallel(
 ) -> Dict[str, np.ndarray]:
     """
     Parallelizes Gammatone extraction across all CPU cores and caches .npy files under /kaggle/working.
-    mode: 'broadband' -> *_bb64.npy or '17ch' -> *_17ch.npy
+    mode: 'broadband' (causal), 'broadband_zp' (zero-phase), or '17ch'
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "_bb64.npy" if mode == "broadband" else "_17ch.npy"
+    suffix = {"broadband": "_bb64.npy", "broadband_zp": "_bb64_zp.npy", "17ch": "_17ch.npy"}[mode]
     unique_paths = sorted({p.resolve(): p for p in wav_paths if p is not None}.values(), key=lambda x: x.name.lower())
 
     def _worker(wp: Path):
@@ -89,7 +94,12 @@ def precompute_audio_cache_parallel(
         if out_p.exists():
             return wp.name.lower(), np.load(out_p)
         g8 = extract_gammatone_8band(wp, target_fs=target_fs)
-        feat = extract_broadband_envelope(g8, audio_lowpass_hz, target_fs) if mode == "broadband" else extract_17ch_speech_features(g8, audio_lowpass_hz, target_fs)
+        if mode == "broadband":
+            feat = extract_broadband_envelope(g8, audio_lowpass_hz, target_fs, zero_phase=False)
+        elif mode == "broadband_zp":
+            feat = extract_broadband_envelope(g8, audio_lowpass_hz, target_fs, zero_phase=True)
+        else:
+            feat = extract_17ch_speech_features(g8, audio_lowpass_hz, target_fs)
         np.save(out_p, feat)
         return wp.name.lower(), feat
 

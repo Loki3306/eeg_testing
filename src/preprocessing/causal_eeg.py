@@ -1,6 +1,5 @@
-"""Causal Raw-to-64Hz EEG Preprocessing (50Hz Notch -> CAR -> Bipolar EOG -> 8:1 Decimation -> Causal Bandpass)."""
+"""Raw-to-64Hz EEG Preprocessing (Supports both Causal Streaming and Zero-Phase Ridge Reference)."""
 
-from typing import Tuple
 import numpy as np
 from scipy import signal
 
@@ -8,7 +7,7 @@ from scipy import signal
 class CausalEEGPreprocessor:
     """
     Causal preprocessing pipeline matching the DTU 512 Hz -> 64 Hz architecture,
-    parameterized dynamically by montage channel count (supports 6-ch or 8-ch cleanly).
+    plus an optional zero-phase 8:1 anti-aliasing decimation mode for offline Ridge baselines.
     """
 
     def __init__(
@@ -35,42 +34,52 @@ class CausalEEGPreprocessor:
         heog: np.ndarray,
         use_car: bool = True,
         use_eog: bool = True,
+        zero_phase: bool = False,
     ) -> np.ndarray:
-        """
-        Processes full continuous 512 Hz EEG (N, 64) causally to 64 Hz (N//8, 64).
-        Step 1: Causal 50 Hz IIR notch.
-        Step 2: Instantaneous Common Average Reference (CAR) across 64 scalp channels.
-        Step 3: EOG linear projection regression using VEOG/HEOG.
-        Step 4: Causal 8th-order anti-aliasing lowpass (<24 Hz) + 8:1 decimation to 64 Hz.
-        """
         x = eeg_scalp.astype(np.float64)
-        # 1. Causal 50 Hz notch
-        zi_n = signal.sosfilt_zi(self.sos_notch)[:, :, None] * x[0:1, :]
-        x, _ = signal.sosfilt(self.sos_notch, x, axis=0, zi=zi_n)
+        if zero_phase:
+            x = signal.sosfiltfilt(self.sos_notch, x, axis=0)
+        else:
+            zi_n = signal.sosfilt_zi(self.sos_notch)[:, :, None] * x[0:1, :]
+            x, _ = signal.sosfilt(self.sos_notch, x, axis=0, zi=zi_n)
 
-        # 2. CAR across scalp channels
         if use_car:
             x = x - np.mean(x, axis=1, keepdims=True)
 
-        # 3. EOG regression (computed cleanly over continuous recording)
         if use_eog and np.std(veog) > 1e-6 and np.std(heog) > 1e-6:
             eog = np.column_stack([veog - np.mean(veog), heog - np.mean(heog)])
-            eog_notch, _ = signal.sosfilt(self.sos_notch, eog, axis=0, zi=signal.sosfilt_zi(self.sos_notch)[:, :, None] * eog[0:1, :])
+            eog_notch = signal.sosfiltfilt(self.sos_notch, eog, axis=0) if zero_phase else signal.sosfilt(
+                self.sos_notch, eog, axis=0, zi=signal.sosfilt_zi(self.sos_notch)[:, :, None] * eog[0:1, :]
+            )[0]
             beta, _, _, _ = np.linalg.lstsq(eog_notch, x, rcond=None)
             x = x - eog_notch @ beta
 
-        # 4. Causal anti-aliasing + 8:1 decimation
-        zi_aa = signal.sosfilt_zi(self.sos_aa)[:, :, None] * x[0:1, :]
-        x_aa, _ = signal.sosfilt(self.sos_aa, x, axis=0, zi=zi_aa)
+        if zero_phase:
+            x_aa = signal.sosfiltfilt(self.sos_aa, x, axis=0)
+        else:
+            zi_aa = signal.sosfilt_zi(self.sos_aa)[:, :, None] * x[0:1, :]
+            x_aa, _ = signal.sosfilt(self.sos_aa, x, axis=0, zi=zi_aa)
         return x_aa[:: self.decim, :].astype(np.float32)
 
 
 def extract_bandpass_causal(eeg_64: np.ndarray, low_hz: float, high_hz: float, fs: float = 64.0, order: int = 2) -> np.ndarray:
-    """Applies causal 2nd-order Butterworth SOS bandpass with DC steady-state initialization."""
+    """Causal 2nd-order Butterworth SOS bandpass."""
     sos = signal.butter(order, [low_hz, high_hz], btype="bandpass", fs=fs, output="sos")
     zi = signal.sosfilt_zi(sos)[:, :, None] * eeg_64[0:1, :].astype(np.float64)
     out, _ = signal.sosfilt(sos, eeg_64.astype(np.float64), axis=0, zi=zi)
     return out.astype(np.float32)
+
+
+def extract_lowpass_zerophase(eeg_64: np.ndarray, cutoff_hz: float = 8.0, fs: float = 64.0, order: int = 4) -> np.ndarray:
+    """Zero-phase 4th-order Butterworth lowpass matching ISEF_Project train_ridge_loso.py."""
+    sos = signal.butter(order, cutoff_hz / (fs / 2.0), btype="low", output="sos")
+    return signal.sosfiltfilt(sos, eeg_64.astype(np.float64), axis=0).astype(np.float32)
+
+
+def extract_bandpass_zerophase(eeg_64: np.ndarray, low_hz: float = 1.0, high_hz: float = 6.0, fs: float = 64.0, order: int = 2) -> np.ndarray:
+    """Zero-phase Butterworth bandpass matching EXP-002 train_matchnet_wavlm.py."""
+    sos = signal.butter(order, [low_hz, high_hz], btype="bandpass", fs=fs, output="sos")
+    return signal.sosfiltfilt(sos, eeg_64.astype(np.float64), axis=0).astype(np.float32)
 
 
 def zscore_per_trial(x: np.ndarray, axis: int = 0) -> np.ndarray:

@@ -112,6 +112,8 @@ def main():
             "fs_hz": raw.fs_hz,
             "eeg_shape": list(meta["eeg_shape"]),
             "n_channels_total": meta["n_channels_total"],
+            "n_event_pairs_total": meta.get("n_event_pairs", 0),
+            "skipped_start_triggers": str(meta.get("skipped_start_triggers", [])),
             "n_trials_competing": len(raw.trials),
             "n_trials_audio_matched": n_matched_audio,
             "target_6ch_verified": has_6,

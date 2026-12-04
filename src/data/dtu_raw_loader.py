@@ -3,19 +3,13 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
 import numpy as np
 import scipy.io as sio
 
 
-# Authoritative 60 competing-talker trial intervals inside the 70 raw DTU event pairs
-# (Interval 0 is baseline trigger 254; omitted intervals are single-talker or non-competing trials).
-COMPETING_RAW_INTERVALS: List[int] = [
-    1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22,
-    23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42,
-    43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 61, 63, 65,
-    66, 67, 68, 69,
-]
+# Single-talker / baseline trigger codes in DTU raw BioSemi recordings
+NON_COMPETING_TRIGGERS = {252, 254}
 
 
 @dataclass
@@ -49,22 +43,32 @@ def _unwrap(val):
     return cur
 
 
+def select_competing_intervals_from_triggers(values_flat: List[int]) -> List[int]:
+    """
+    Dynamically identifies competing-talker trial intervals for any DTU subject.
+    Each interval i has start trigger values_flat[2*i] and end trigger values_flat[2*i + 1].
+    Triggers 252 and 254 mark baseline / single-talker presentations and are excluded.
+    """
+    n_pairs = len(values_flat) // 2
+    competing = [
+        i for i in range(n_pairs)
+        if values_flat[2 * i] not in NON_COMPETING_TRIGGERS and values_flat[2 * i] < 250
+    ]
+    return competing
+
+
 def discover_dtu_subjects(eeg_root: Path) -> List[Path]:
     """Discovers S1.mat..S18.mat cleanly sorted by numeric subject index."""
     if not eeg_root.exists():
         raise FileNotFoundError(f"DTU EEG root does not exist: {eeg_root}")
     candidates = [p for p in eeg_root.rglob("*.mat") if "data_preproc" not in p.name.lower()]
-    valid = []
-    for p in candidates:
-        stem = p.stem.upper()
-        if stem.startswith("S") and stem[1:].isdigit():
-            valid.append(p)
+    valid = [p for p in candidates if p.stem.upper().startswith("S") and p.stem[1:].isdigit()]
     by_stem = {p.stem.upper(): p for p in valid}
     return sorted(by_stem.values(), key=lambda p: int(p.stem[1:]))
 
 
 def inspect_mat_metadata(mat_path: Path) -> Dict:
-    """Inspects a raw DTU .mat file's struct fields, sampling rate, channels, and event pairs."""
+    """Inspects a raw DTU .mat file's struct fields, sampling rate, channels, and trigger pairs."""
     mat = sio.loadmat(str(mat_path), struct_as_record=False, squeeze_me=False)
     top_keys = [k for k in mat.keys() if not k.startswith("__")]
     if "data" not in mat:
@@ -81,9 +85,16 @@ def inspect_mat_metadata(mat_path: Path) -> Dict:
     eeg_shape = tuple(data.eeg[0, 0].shape) if isinstance(data.eeg, np.ndarray) and data.eeg.dtype == object else tuple(np.asarray(data.eeg).shape)
 
     n_events = 0
+    competing_count = 0
+    skipped_triggers = []
     if hasattr(data, "event") and hasattr(data.event[0, 0], "eeg"):
         ev = data.event[0, 0].eeg[0, 0]
-        n_events = int(len(ev.sample.ravel())) if hasattr(ev, "sample") else 0
+        if hasattr(ev, "sample") and hasattr(ev, "value"):
+            n_events = int(len(ev.sample.ravel()))
+            vals = [int(_unwrap(v)) for v in ev.value.ravel()]
+            comp = select_competing_intervals_from_triggers(vals)
+            competing_count = len(comp)
+            skipped_triggers = sorted({vals[2 * i] for i in range(len(vals) // 2) if i not in set(comp)})
 
     return {
         "subject_id": mat_path.stem.upper(),
@@ -96,11 +107,13 @@ def inspect_mat_metadata(mat_path: Path) -> Dict:
         "channel_names": chan_names,
         "n_events": n_events,
         "n_event_pairs": n_events // 2,
+        "n_competing_intervals": competing_count,
+        "skipped_start_triggers": skipped_triggers,
     }
 
 
 def load_raw_dtu_subject(mat_path: Path) -> RawSubjectData:
-    """Loads full continuous 512 Hz BioSemi EEG, EOG, channel names, and 60 competing trial bounds."""
+    """Loads full continuous 512 Hz BioSemi EEG, EOG, channel names, and dynamically selected competing trials."""
     mat = sio.loadmat(str(mat_path), struct_as_record=False, squeeze_me=False)
     data = mat["data"][0, 0]
     fs = float(_unwrap(data.fsample[0, 0].eeg)) if hasattr(data, "fsample") else 512.0
@@ -128,15 +141,16 @@ def load_raw_dtu_subject(mat_path: Path) -> RawSubjectData:
     trials: List[RawTrialRecord] = []
     ev = data.event[0, 0].eeg[0, 0]
     samples = ev.sample.ravel()
-    values = ev.value.ravel()
-    n_pairs = len(samples) // 2
-    intervals = [r for r in COMPETING_RAW_INTERVALS if 2 * r + 1 < len(samples)] if n_pairs >= 70 else list(range(n_pairs))
+    values = [int(_unwrap(v)) for v in ev.value.ravel()]
+    intervals = select_competing_intervals_from_triggers(values)
+    if len(intervals) != 60:
+        print(f"[WARNING] {mat_path.stem}: expected 60 competing trials via trigger filter, got {len(intervals)}")
 
     for t_idx, r_idx in enumerate(intervals):
         s0 = int(_unwrap(samples[2 * r_idx]))
         s1 = int(_unwrap(samples[2 * r_idx + 1]))
-        v0 = int(_unwrap(values[2 * r_idx])) if 2 * r_idx < len(values) else -1
-        v1 = int(_unwrap(values[2 * r_idx + 1])) if 2 * r_idx + 1 < len(values) else -1
+        v0 = values[2 * r_idx]
+        v1 = values[2 * r_idx + 1]
         trials.append(RawTrialRecord(
             trial_index=t_idx,
             raw_interval_idx=r_idx,
