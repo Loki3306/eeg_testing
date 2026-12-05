@@ -34,7 +34,7 @@ from configs.dataset_config import DTU_EEG_ROOT, DTU_AUDIO_ROOT, OUTPUT_ROOT, AU
 from configs.montage_config import REFERENCE_8CH_EXPANDED, resolve_channel_indices
 from src.data.dtu_raw_loader import discover_dtu_subjects, load_raw_dtu_subject
 from src.data.audio_mapping import load_audio_mapping, index_audio_files, resolve_trial_audio_pair
-from src.audio.gammatone import extract_or_load_gammatone_cache
+from src.audio.gammatone import precompute_audio_cache_parallel
 from src.preprocessing.causal_eeg import CausalEEGPreprocessor
 from src.streaming.causal_filters import DualBandCausalEEGFilter
 from src.training.neuroconformer_pipeline import FS, butter_lowpass_sosfilt, train_and_evaluate_split
@@ -76,39 +76,20 @@ def prepare_subject_trials(
             continue
         s0, s1 = tr.start_sample // 8, tr.end_sample // 8
         raw_eeg = eeg64[s0:s1, ch_idx].astype(np.float32)
-        cur_ya = gammatone_cache[fa].astype(np.float32)  # (8, T)
-        cur_yb = gammatone_cache[fb].astype(np.float32)
-        min_len = min(len(raw_eeg), cur_ya.shape[-1], cur_yb.shape[-1])
+        ya_c = gammatone_cache[fa].astype(np.float32)  # (17, T)
+        yb_c = gammatone_cache[fb].astype(np.float32)
+        min_len = min(len(raw_eeg), ya_c.shape[-1], yb_c.shape[-1])
         if min_len < int(args.window_sec * FS):
             continue
         raw_eeg = raw_eeg[:min_len]
-        cur_ya = cur_ya[:, :min_len]
-        cur_yb = cur_yb[:, :min_len]
+        ya_c = ya_c[:, :min_len]
+        yb_c = yb_c[:, :min_len]
 
         causal_eeg_filter.reset()
         eeg_erp, eeg_alpha = causal_eeg_filter.process_chunk(raw_eeg)
         eeg_erp = (eeg_erp - np.mean(eeg_erp, axis=0, keepdims=True)) / (np.std(eeg_erp, axis=0, keepdims=True) + 1e-12)
         eeg_alpha = (eeg_alpha - np.mean(eeg_alpha, axis=0, keepdims=True)) / (np.std(eeg_alpha, axis=0, keepdims=True) + 1e-12)
         eeg_c = np.concatenate([eeg_erp, eeg_alpha], axis=-1)  # (T, 16)
-
-        ya_c = butter_lowpass_sosfilt(cur_ya, args.audio_lowpass, FS, order=2).astype(np.float32)
-        yb_c = butter_lowpass_sosfilt(cur_yb, args.audio_lowpass, FS, order=2).astype(np.float32)
-        ya_c = (ya_c - np.mean(ya_c, axis=-1, keepdims=True)) / (np.std(ya_c, axis=-1, keepdims=True) + 1e-12)
-        yb_c = (yb_c - np.mean(yb_c, axis=-1, keepdims=True)) / (np.std(yb_c, axis=-1, keepdims=True) + 1e-12)
-
-        if args.include_onsets:
-            oa = np.maximum(0.0, np.diff(ya_c, prepend=ya_c[:, :1], axis=-1))
-            ob = np.maximum(0.0, np.diff(yb_c, prepend=yb_c[:, :1], axis=-1))
-            oa = (oa - np.mean(oa, axis=-1, keepdims=True)) / (np.std(oa, axis=-1, keepdims=True) + 1e-12)
-            ob = (ob - np.mean(ob, axis=-1, keepdims=True)) / (np.std(ob, axis=-1, keepdims=True) + 1e-12)
-            ya_c = np.concatenate([ya_c, oa], axis=0)
-            yb_c = np.concatenate([yb_c, ob], axis=0)
-
-        if args.include_broadband:
-            bba = np.mean(ya_c[:8], axis=0, keepdims=True)
-            bbb = np.mean(yb_c[:8], axis=0, keepdims=True)
-            ya_c = np.concatenate([bba, ya_c], axis=0)
-            yb_c = np.concatenate([bbb, yb_c], axis=0)
 
         trial_dir = 1.0 if tr.trigger_start == 1 else 0.0
         trials_out.append({
@@ -215,7 +196,7 @@ def main():
         p for mp in eeg_files for t in range(60)
         for p in resolve_trial_audio_pair(mapping, audio_idx, mp.stem.upper(), t)[:2] if p is not None
     }, key=lambda x: x.name.lower())
-    gammatone_cache = extract_or_load_gammatone_cache(needed_wavs, args.output_root / "gammatone_8band_cache", n_jobs=min(4, os.cpu_count() or 2))
+    gammatone_cache = precompute_audio_cache_parallel(needed_wavs, args.output_root / "gammatone_17ch_cache", mode="17ch", audio_lowpass_hz=args.audio_lowpass, target_fs=TARGET_FS_HZ, n_jobs=min(4, os.cpu_count() or 2))
 
     print(f"[PREPROC] Preprocessing {len(eeg_files)} subjects in parallel for NeuroConformer-v4 (near_ear_expanded, 16ch dual-band + 17ch audio)...")
     subj_trials: Dict[str, List[Dict]] = {}
