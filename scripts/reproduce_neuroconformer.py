@@ -46,15 +46,33 @@ def prepare_subject_trials(
     audio_idx: Dict[str, Path],
     gammatone_cache: Dict[str, np.ndarray],
     args,
+    eeg_cache_dir: Path,
 ) -> Tuple[str, List[Dict]]:
-    raw = load_raw_dtu_subject(mp)
-    scalp_names = [raw.channel_names[i] for i in raw.scalp_indices]
+    sid = mp.stem.upper()
+    c_npy = eeg_cache_dir / f"{sid}_eeg64_zp.npy"
+    c_meta = eeg_cache_dir / f"{sid}_meta.json"
+    if c_npy.exists() and c_meta.exists():
+        eeg64 = np.load(c_npy)
+        meta = json.loads(c_meta.read_text(encoding="utf-8"))
+        scalp_names = meta["scalp_names"]
+        trials_meta = meta["trials"]
+    else:
+        raw = load_raw_dtu_subject(mp)
+        scalp_names = [raw.channel_names[i] for i in raw.scalp_indices]
+        eeg64 = CausalEEGPreprocessor().preprocess_continuous_to_64hz(
+            raw.eeg_scalp, raw.veog, raw.heog, use_car=True, use_eog=True, zero_phase=True
+        )
+        trials_meta = [
+            {"trial_index": tr.trial_index, "start_sample": tr.start_sample, "end_sample": tr.end_sample, "trigger_start": tr.trigger_start}
+            for tr in raw.trials
+        ]
+        del raw.eeg_scalp, raw.veog, raw.heog
+        gc.collect()
+        eeg_cache_dir.mkdir(parents=True, exist_ok=True)
+        np.save(c_npy, eeg64)
+        c_meta.write_text(json.dumps({"scalp_names": scalp_names, "trials": trials_meta}), encoding="utf-8")
+
     ch_idx = resolve_channel_indices(scalp_names, REFERENCE_8CH_EXPANDED)
-    eeg64 = CausalEEGPreprocessor().preprocess_continuous_to_64hz(
-        raw.eeg_scalp, raw.veog, raw.heog, use_car=True, use_eog=True, zero_phase=True
-    )
-    del raw.eeg_scalp, raw.veog, raw.heog
-    gc.collect()
 
     causal_eeg_filter = DualBandCausalEEGFilter(
         erp_lowcut=args.eeg_lowcut,
@@ -67,14 +85,14 @@ def prepare_subject_trials(
     )
 
     trials_out = []
-    for tr in raw.trials:
-        pa, pb, _ = resolve_trial_audio_pair(mapping, audio_idx, raw.subject_id, tr.trial_index)
+    for tr in trials_meta:
+        pa, pb, _ = resolve_trial_audio_pair(mapping, audio_idx, sid, tr["trial_index"])
         if pa is None or pb is None:
             continue
         fa, fb = pa.name.lower(), pb.name.lower()
         if fa not in gammatone_cache or fb not in gammatone_cache:
             continue
-        s0, s1 = tr.start_sample // 8, tr.end_sample // 8
+        s0, s1 = tr["start_sample"] // 8, tr["end_sample"] // 8
         raw_eeg = eeg64[s0:s1, ch_idx].astype(np.float32)
         ya_c = gammatone_cache[fa].astype(np.float32)  # (17, T)
         yb_c = gammatone_cache[fb].astype(np.float32)
@@ -91,9 +109,9 @@ def prepare_subject_trials(
         eeg_alpha = (eeg_alpha - np.mean(eeg_alpha, axis=0, keepdims=True)) / (np.std(eeg_alpha, axis=0, keepdims=True) + 1e-12)
         eeg_c = np.concatenate([eeg_erp, eeg_alpha], axis=-1)  # (T, 16)
 
-        trial_dir = 1.0 if tr.trigger_start == 1 else 0.0
+        trial_dir = 1.0 if tr["trigger_start"] == 1 else 0.0
         trials_out.append({
-            "trial_index": tr.trial_index,
+            "trial_index": tr["trial_index"],
             "eeg": eeg_c,   # (T, 16)
             "ya": ya_c,     # (17, T)
             "yb": yb_c,     # (17, T)
@@ -103,7 +121,7 @@ def prepare_subject_trials(
 
     del eeg64
     gc.collect()
-    return raw.subject_id, trials_out
+    return sid, trials_out
 
 
 def chunk_trials(trials: List[Dict], win_samples: int, hop_samples: int):
@@ -198,10 +216,11 @@ def main():
     }, key=lambda x: x.name.lower())
     gammatone_cache = precompute_audio_cache_parallel(needed_wavs, args.output_root / "gammatone_17ch_cache", mode="17ch", audio_lowpass_hz=args.audio_lowpass, target_fs=int(TARGET_FS_HZ), n_jobs=min(4, os.cpu_count() or 2))
 
-    print(f"[PREPROC] Preprocessing {len(eeg_files)} subjects in parallel for NeuroConformer-v4 (near_ear_expanded, 16ch dual-band + 17ch audio)...")
+    eeg_cache_dir = args.output_root / "eeg_64hz_cache"
+    print(f"[PREPROC] Preprocessing {len(eeg_files)} subjects in parallel for NeuroConformer-v4 (cache={eeg_cache_dir})...")
     subj_trials: Dict[str, List[Dict]] = {}
     for sid, tlist in Parallel(n_jobs=min(4, os.cpu_count() or 2), prefer="threads")(
-        delayed(prepare_subject_trials)(mp, mapping, audio_idx, gammatone_cache, args) for mp in eeg_files
+        delayed(prepare_subject_trials)(mp, mapping, audio_idx, gammatone_cache, args, eeg_cache_dir) for mp in eeg_files
     ):
         subj_trials[sid] = tlist
 
