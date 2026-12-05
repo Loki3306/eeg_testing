@@ -601,8 +601,24 @@ def train_and_evaluate_split(
         # Symmetric 2AFC Precision / Recall / F1 / Confusion Matrix for Tier 2 (Adapted 5s)
         y_true_sym = np.concatenate([np.ones(len(flat_ad_m), dtype=int), np.zeros(len(flat_ad_m), dtype=int)])
         y_pred_sym = np.concatenate([(flat_ad_m >= 0).astype(int), (-flat_ad_m >= 0).astype(int)])
-        prec, rec, f1, _ = precision_recall_fscore_support(y_true_sym, y_pred_sym, average="binary", zero_division=0)
+        prec_c, rec_c, f1_c, _ = precision_recall_fscore_support(y_true_sym, y_pred_sym, labels=[0, 1], average=None, zero_division=0)
         cm = confusion_matrix(y_true_sym, y_pred_sym, labels=[0, 1]).tolist()
+
+        # Collect raw per-window probabilities for this subject
+        if not hasattr(train_and_evaluate_split, "_raw_rows"):
+            train_and_evaluate_split._raw_rows = []
+        for tr_i, m_seq in enumerate(ad_margins):
+            for w_i, m_val in enumerate(m_seq):
+                prob_a = float(1.0 / (1.0 + np.exp(-np.clip(m_val, -30.0, 30.0))))
+                train_and_evaluate_split._raw_rows.append({
+                    "subject": sub_name,
+                    "trial_idx_in_test": tr_i,
+                    "win_idx": w_i,
+                    "margin_delta": float(m_val),
+                    "prob_attended": prob_a,
+                    "pred": "A" if m_val >= 0 else "B",
+                    "correct": int(m_val >= 0),
+                })
 
         subject_results[sub_name] = {
             "tier1_zero_shot_5s": round(t1_acc, 2),
@@ -617,9 +633,12 @@ def train_and_evaluate_split(
             "acc_5s_isolated": round(acc_5s_iso, 2),
             "multiscale_10s": round(acc_10s, 2),
             "multiscale_20s": round(acc_20s, 2),
-            "precision_5s": round(float(prec) * 100.0, 2),
-            "recall_5s": round(float(rec) * 100.0, 2),
-            "f1_5s": round(float(f1) * 100.0, 2),
+            "precision_class0_5s": round(float(prec_c[0]) * 100.0, 2),
+            "precision_class1_5s": round(float(prec_c[1]) * 100.0, 2),
+            "recall_class0_5s": round(float(rec_c[0]) * 100.0, 2),
+            "recall_class1_5s": round(float(rec_c[1]) * 100.0, 2),
+            "f1_class0_5s": round(float(f1_c[0]) * 100.0, 2),
+            "f1_class1_5s": round(float(f1_c[1]) * 100.0, 2),
             "confusion_matrix_5s": cm,
             "ctrl_zero_eeg_5s": round(acc_zero, 2),
             "ctrl_shuf_eeg_5s": round(acc_shuf, 2),
@@ -635,5 +654,7 @@ def train_and_evaluate_split(
     scalar_keys = [k for k, v in next(iter(subject_results.values())).items() if not isinstance(v, list)]
     means = {k: round(float(np.mean([v[k] for v in subject_results.values()])), 2) for k in scalar_keys}
     total_cm = np.sum([np.array(v["confusion_matrix_5s"]) for v in subject_results.values()], axis=0).tolist()
-    summary = {"best_val_acc": round(best_val_acc, 2), "means": means, "confusion_matrix_5s_total": total_cm, "subject_accuracies": subject_results}
+    raw_rows = getattr(train_and_evaluate_split, "_raw_rows", [])
+    train_and_evaluate_split._raw_rows = []
+    summary = {"best_val_acc": round(best_val_acc, 2), "means": means, "confusion_matrix_5s_total": total_cm, "subject_accuracies": subject_results, "raw_window_predictions": raw_rows}
     return summary, best_weights

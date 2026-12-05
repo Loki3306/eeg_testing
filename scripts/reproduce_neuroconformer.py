@@ -272,6 +272,9 @@ def main():
         means = {k: round(float(np.mean([v[k] for v in all_subj_res.values()])), 2) for k in next(iter(all_subj_res.values())).keys()}
         summary = {"split_mode": "loso", "means": means, "subject_accuracies": all_subj_res}
 
+    raw_preds = summary.pop("raw_window_predictions", [])
+    if raw_preds:
+        pd.DataFrame(raw_preds).to_csv(out_dir / "raw_predictions_per_window.csv", index=False)
     (out_dir / "reproduction_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out_dir / "HISTORICAL_REPRODUCTION_RESULTS.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     pd.DataFrame.from_dict(summary["subject_accuracies"], orient="index").to_csv(out_dir / "reproduction_per_subject.csv")
