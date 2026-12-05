@@ -1,0 +1,42 @@
+{
+  "experiment": "Experiment 43: Train and Validate SixChannelNeuroConformerDecoder on DTU (18-Fold LOSO)",
+  "target_montage": ["FT7", "T7", "TP7", "FT8", "T8", "TP8"],
+  "eeg_channels_dual_band": 12,
+  "audio_channels_17ch": 17,
+  "fs_hz": 64,
+  "erp_band_hz": [1.0, 6.5],
+  "alpha_band_hz": [8.0, 13.0],
+  "audio_lowpass_hz": 8.0,
+  "window_sec": 5.0,
+  "train_hop_sec": 1.0,
+  "eval_step_sec": 0.5,
+  "batch_size": 128,
+  "seed": 44,
+  "configs": {
+    "A_transfer_frozen": {
+      "init_from": "checkpoints/hybrid_neuro_conformer_seed44.pt",
+      "freeze_transferred": true,
+      "epochs": 12,
+      "lr": 0.0003
+    },
+    "B_partial_finetune": {
+      "init_from": "checkpoints/hybrid_neuro_conformer_seed44.pt",
+      "stage1_frozen_epochs": 4,
+      "stage1_lr": 0.0003,
+      "stage2_unfreeze_epochs": 8,
+      "stage2_lr": 0.00008
+    },
+    "C_scratch": {
+      "init_from": null,
+      "epochs": 12,
+      "lr": 0.00012
+    }
+  },
+  "sticky_hysteresis": {
+    "alpha": 0.85,
+    "threshold_switch": 0.2,
+    "threshold_maintain": 0.08,
+    "n_confirm": 2,
+    "leaky_gamma": 0.9
+  }
+}
