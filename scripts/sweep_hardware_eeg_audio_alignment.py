@@ -25,7 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.run_hardware_inference import preprocess_250hz_to_dualband_64hz
+from scripts.run_hardware_inference import load_hardware_tsv, preprocess_250hz_to_dualband_64hz
+from src.audio.gammatone import _erb_space, extract_17ch_speech_features
 from src.models.neuro_conformer_6ch import SixChannelNeuroConformerDecoder, load_compatible_weights_from_8ch
 from src.selective_aad.temporal_gate import SignalQualityMonitor, StickyHysteresisGate
 
@@ -230,9 +231,37 @@ def generate_plots(ac_rows: List[Dict], ac_curves: Dict, sweep_df: pd.DataFrame,
     plt.close(fig)
 
 
+def load_audio_16k_mono(path: Path) -> np.ndarray:
+    """Loads .mp3 / .m4a / .wav as 16 kHz mono float32 via ffmpeg or librosa."""
+    import subprocess
+    try:
+        raw = subprocess.check_output(
+            ["ffmpeg", "-v", "quiet", "-i", str(path), "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]
+        )
+        return np.frombuffer(raw, dtype=np.float32).copy()
+    except Exception:
+        import librosa
+        y, _ = librosa.load(str(path), sr=16000, mono=True)
+        return y.astype(np.float32)
+
+
+def extract_17ch_from_16k(wav_16k: np.ndarray, fs: int = 16000, target_fs: int = 64) -> np.ndarray:
+    """Extracts 17-ch [1 broadband, 8 Gammatone subbands, 8 onsets] at 64 Hz from 16 kHz mono array."""
+    audio = wav_16k.astype(np.float64)
+    cfs = _erb_space(100.0, 7500.0, 8)
+    b_lp, a_lp = signal.butter(3, 8.0 / (fs / 2.0), btype="low")
+    bands = []
+    for cf in cfs:
+        b_gt, a_gt = signal.gammatone(cf, "fir", fs=fs)
+        comp = np.abs(signal.lfilter(b_gt, a_gt, audio)) ** 0.6
+        env = signal.filtfilt(b_lp, a_lp, comp)
+        bands.append(signal.resample_poly(env, 4, 1000))  # 16000 * 4 / 1000 = 64 Hz
+    return extract_17ch_speech_features(np.vstack(bands).astype(np.float32), audio_lowpass_hz=8.0, fs=float(target_fs))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Hardware 6-Ch Acoustic Alignment + EEG-Audio Offset Sweep")
-    parser.add_argument("--data-root", type=Path, required=True, help="Path to aad_6ch_dtu_compatible directory")
+    parser.add_argument("--data-root", type=Path, required=True, help="Path to yug-6ch-dataset / aad_data_6_channels / aad_6ch_dtu_compatible")
     parser.add_argument("--checkpoint-8ch", type=Path, default=REPO_ROOT / "checkpoints" / "hybrid_neuro_conformer_seed44.pt")
     parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "outputs" / "hardware_alignment_sweep")
     parser.add_argument("--offset-min", type=float, default=-15.0)
@@ -243,11 +272,49 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    meta_df = pd.read_csv(args.data_root / "metadata" / "trial_metadata.csv")
-    left_16k = np.load(args.data_root / "audio" / "source_audio" / "left_man_16k_mono.npy")
-    right_16k = np.load(args.data_root / "audio" / "source_audio" / "right_woman_16k_mono.npy")
-    left_17 = np.load(args.data_root / "audio" / "gammatone" / "left_man_17ch_64hz.npy").astype(np.float32)
-    right_17 = np.load(args.data_root / "audio" / "gammatone" / "right_woman_17ch_64hz.npy").astype(np.float32)
+    # Auto-detect raw aad_data_6_channels vs pre-converted aad_6ch_dtu_compatible
+    root = args.data_root
+    if (root / "aad_data_6_channels").exists():
+        root = root / "aad_data_6_channels"
+    is_processed = (root / "metadata" / "trial_metadata.csv").exists()
+
+    if is_processed:
+        meta_df = pd.read_csv(root / "metadata" / "trial_metadata.csv")
+        left_16k = np.load(root / "audio" / "source_audio" / "left_man_16k_mono.npy")
+        right_16k = np.load(root / "audio" / "source_audio" / "right_woman_16k_mono.npy")
+        left_17 = np.load(root / "audio" / "gammatone" / "left_man_17ch_64hz.npy").astype(np.float32)
+        right_17 = np.load(root / "audio" / "gammatone" / "right_woman_17ch_64hz.npy").astype(np.float32)
+        trial_specs = [
+            {
+                "trial_id": r["trial_id"],
+                "side": str(r["attention_side"]).strip().lower(),
+                "mic_fn": lambda tid=r["trial_id"]: np.load(root / "audio" / "microphone_audio" / f"{tid}_mic_16k_mono.npy"),
+                "eeg_fn": lambda tid=r["trial_id"]: np.load(root / "eeg" / "raw_converted" / f"{tid}_eeg_250hz_uV.npy").T,
+            }
+            for _, r in meta_df.iterrows()
+        ]
+    else:
+        left_16k = load_audio_16k_mono(root / "left_man.mp3")
+        right_16k = load_audio_16k_mono(root / "right_woman.mp3")
+        left_17 = extract_17ch_from_16k(left_16k)
+        right_17 = extract_17ch_from_16k(right_16k)
+        raw_trials = [
+            ("trial_01", "1_left", "left", "Device_1_Volts.xls"),
+            ("trial_02", "2_rught", "right", "Device_2_Volts.xls"),
+            ("trial_03", "3_left", "left", "Device_3_Volts.xls"),
+            ("trial_04", "4_right", "right", "Device_4_Volts.xls"),
+            ("trial_05", "5_left", "left", "Device_5_Volts.xls"),
+            ("trial_06", "6_right", "right", "Device_6_Volts.xls"),
+        ]
+        trial_specs = [
+            {
+                "trial_id": tid,
+                "side": side,
+                "mic_fn": lambda fld=fld: load_audio_16k_mono(root / fld / "Recording.m4a"),
+                "eeg_fn": lambda fld=fld, xf=xf: load_hardware_tsv(root / fld / xf, PROVISIONAL_CH_NAMES),
+            }
+            for tid, fld, side, xf in raw_trials
+        ]
 
     left_env = compute_envelope_64hz(left_16k)
     right_env = compute_envelope_64hz(right_16k)
@@ -259,10 +326,9 @@ def main():
     offsets = np.round(np.arange(args.offset_min, args.offset_max + 1e-6, args.offset_step), 3)
     ac_rows, ac_curves, sweep_rows, quality_audit = [], {}, [], {}
 
-    for _, row in meta_df.iterrows():
-        tid = row["trial_id"]
-        side = str(row["attention_side"]).strip().lower()
-        mic_16k = np.load(args.data_root / "audio" / "microphone_audio" / f"{tid}_mic_16k_mono.npy")
+    for spec in trial_specs:
+        tid, side = spec["trial_id"], spec["side"]
+        mic_16k = spec["mic_fn"]()
         mic_env = compute_envelope_64hz(mic_16k)
         lags, cl, bl_l, rl, zl = acoustic_cross_correlation(mic_env, left_env)
         _, cr, bl_r, rr, zr = acoustic_cross_correlation(mic_env, right_env)
@@ -274,7 +340,7 @@ def main():
             "best_lag_attended_sec": bl_l if side == "left" else bl_r,
         })
 
-        raw_250 = np.load(args.data_root / "eeg" / "raw_converted" / f"{tid}_eeg_250hz_uV.npy").T  # (30000, 6)
+        raw_250 = spec["eeg_fn"]()  # (30000, 6) in CH1..CH6 order
         quality_audit[tid] = audit_channel_quality(raw_250, fs=250.0)
         reordered_250 = raw_250[:, PROVISIONAL_TO_TARGET_IDX]
         eeg_12 = preprocess_250hz_to_dualband_64hz(reordered_250)
