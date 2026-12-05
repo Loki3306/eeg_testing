@@ -196,7 +196,7 @@ def main():
         p for mp in eeg_files for t in range(60)
         for p in resolve_trial_audio_pair(mapping, audio_idx, mp.stem.upper(), t)[:2] if p is not None
     }, key=lambda x: x.name.lower())
-    gammatone_cache = precompute_audio_cache_parallel(needed_wavs, args.output_root / "gammatone_17ch_cache", mode="17ch", audio_lowpass_hz=args.audio_lowpass, target_fs=TARGET_FS_HZ, n_jobs=min(4, os.cpu_count() or 2))
+    gammatone_cache = precompute_audio_cache_parallel(needed_wavs, args.output_root / "gammatone_17ch_cache", mode="17ch", audio_lowpass_hz=args.audio_lowpass, target_fs=int(TARGET_FS_HZ), n_jobs=min(4, os.cpu_count() or 2))
 
     print(f"[PREPROC] Preprocessing {len(eeg_files)} subjects in parallel for NeuroConformer-v4 (near_ear_expanded, 16ch dual-band + 17ch audio)...")
     subj_trials: Dict[str, List[Dict]] = {}
