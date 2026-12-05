@@ -502,19 +502,51 @@ def _select_alpha_inner_cv(
     max_lag_samples: int = 16,
 ) -> float:
     win_5 = int(5.0 * fs_hz)
-    best_alpha = float(alphas[0])
-    best_score = -1.0
-    for alpha in alphas:
-        fold_accs = []
-        for tr_in, va_in in folds:
-            w_in, _, _, _ = solve_standardized_ridge_from_stats(tr_in, alpha=float(alpha))
-            ms = [score_trial_windows(v, w_in, win_5, win_5, max_lag_samples, "true", fs_hz=fs_hz) for v in va_in]
-            fold_accs.append(_margins_to_acc(np.concatenate(ms)))
-        mean_acc = float(np.mean(fold_accs))
-        if mean_acc > best_score:
-            best_score = mean_acc
-            best_alpha = float(alpha)
-    return best_alpha
+    m_win = win_5 - max_lag_samples
+    n_alphas = len(alphas)
+    alpha_scores = np.zeros(n_alphas, dtype=np.float64)
+
+    for tr_in, va_in in folds:
+        W_mat = np.column_stack([
+            solve_standardized_ridge_from_stats(tr_in, alpha=float(a))[0] for a in alphas
+        ])  # (P, n_alphas)
+
+        margins_per_alpha: List[np.ndarray] = [[] for _ in range(n_alphas)]  # type: ignore[misc]
+        for v in va_in:
+            starts = range(0, v.min_len - win_5 + 1, win_5)
+            n_w = len(starts)
+            if n_w == 0:
+                continue
+            Yhat = v.X_lag @ W_mat  # (T - L, n_alphas)
+            # Vectorized non-overlapping 5s window Pearson correlation across all alphas
+            yh_w = np.stack([Yhat[s : s + m_win] for s in starts], axis=0)  # (n_w, m_win, n_alphas)
+            ya_w = np.stack([v.ya[s : s + m_win] for s in starts], axis=0)[:, :, None]  # (n_w, m_win, 1)
+            yb_w = np.stack([v.yb[s : s + m_win] for s in starts], axis=0)[:, :, None]
+
+            yh_c = yh_w - np.mean(yh_w, axis=1, keepdims=True)
+            ya_c = ya_w - np.mean(ya_w, axis=1, keepdims=True)
+            yb_c = yb_w - np.mean(yb_w, axis=1, keepdims=True)
+
+            yh_ss = np.sum(yh_c * yh_c, axis=1)
+            ya_ss = np.sum(ya_c * ya_c, axis=1)
+            yb_ss = np.sum(yb_c * yb_c, axis=1)
+
+            ra = np.sum(yh_c * ya_c, axis=1) / np.sqrt(np.maximum(yh_ss * ya_ss, 1e-24))
+            rb = np.sum(yh_c * yb_c, axis=1) / np.sqrt(np.maximum(yh_ss * yb_ss, 1e-24))
+            ra = np.where((yh_ss < 1e-20) | (ya_ss < 1e-20), 0.0, ra)
+            rb = np.where((yh_ss < 1e-20) | (yb_ss < 1e-20), 0.0, rb)
+            diff = ra - rb  # (n_w, n_alphas)
+            for ai in range(n_alphas):
+                margins_per_alpha[ai].append(diff[:, ai])
+
+        for ai in range(n_alphas):
+            if margins_per_alpha[ai]:
+                alpha_scores[ai] += _margins_to_acc(np.concatenate(margins_per_alpha[ai]))
+            else:
+                alpha_scores[ai] += 50.0
+
+    best_idx = int(np.argmax(alpha_scores))
+    return float(alphas[best_idx])
 
 
 def run_loso_ridge_protocol(
