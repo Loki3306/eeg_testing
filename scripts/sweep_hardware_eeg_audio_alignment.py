@@ -164,10 +164,11 @@ def generate_plots(ac_rows: List[Dict], ac_curves: Dict, sweep_df: pd.DataFrame,
 
     # 1. Audio envelope cross-correlation
     fig, axes = plt.subplots(2, 3, figsize=(15, 8), sharex=True, sharey=True)
-    for ax, (tid, (lags, cl, cr)) in zip(axes.ravel(), sorted(ac_curves.items())):
-        mask = (lags >= -20) & (lags <= 20)
-        ax.plot(lags[mask], cl[mask], label="left_man", alpha=0.85)
-        ax.plot(lags[mask], cr[mask], label="right_woman", alpha=0.85)
+    for ax, (tid, (lags_l, cl, lags_r, cr)) in zip(axes.ravel(), sorted(ac_curves.items())):
+        ml = (lags_l >= -20) & (lags_l <= 20)
+        mr = (lags_r >= -20) & (lags_r <= 20)
+        ax.plot(lags_l[ml], cl[ml], label="left_man", alpha=0.85)
+        ax.plot(lags_r[mr], cr[mr], label="right_woman", alpha=0.85)
         ax.set_title(tid)
         ax.grid(alpha=0.3)
     axes[0, 0].legend(loc="upper right")
@@ -337,9 +338,9 @@ def main():
         tid, side = spec["trial_id"], spec["side"]
         mic_16k = spec["mic_fn"]()
         mic_env = compute_envelope_64hz(mic_16k)
-        lags, cl, bl_l, rl, zl = acoustic_cross_correlation(mic_env, left_env)
-        _, cr, bl_r, rr, zr = acoustic_cross_correlation(mic_env, right_env)
-        ac_curves[tid] = (lags, cl, cr)
+        lags_l, cl, bl_l, rl, zl = acoustic_cross_correlation(mic_env, left_env)
+        lags_r, cr, bl_r, rr, zr = acoustic_cross_correlation(mic_env, right_env)
+        ac_curves[tid] = (lags_l, cl, lags_r, cr)
         ac_rows.append({
             "trial_id": tid, "attention_side": side,
             "best_lag_left_sec": bl_l, "r_left": rl, "z_left": zl,
