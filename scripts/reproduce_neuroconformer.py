@@ -15,7 +15,9 @@ import argparse
 import gc
 import json
 import math
+import multiprocessing as mp
 import os
+import queue
 import random
 import sys
 import time
@@ -23,6 +25,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
+import psutil
 from joblib import Parallel, delayed
 import torch
 
@@ -115,6 +118,8 @@ def prepare_subject_trials(
             "eeg": eeg_c,   # (T, 16)
             "ya": ya_c,     # (17, T)
             "yb": yb_c,     # (17, T)
+            "fa": fa,
+            "fb": fb,
             "dir": trial_dir,
             "min_len": min_len,
         })
@@ -139,6 +144,109 @@ def chunk_trials(trials: List[Dict], win_samples: int, hop_samples: int):
     if not X:
         return np.empty((0,)), np.empty((0,)), np.empty((0,)), np.empty((0,))
     return np.stack(X), np.stack(YA), np.stack(YB), np.array(D, dtype=np.float32)
+
+
+def _build_gpu_banks(
+    subj_trials_meta: Dict[str, List[Dict]],
+    gammatone_cache: Dict[str, np.ndarray],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, List[Dict]]]:
+    """Packs all 18 subjects' 16-ch EEG and unique 17-ch audio trials onto GPU once per worker."""
+    max_t_eeg = max(tr["min_len"] for tlist in subj_trials_meta.values() for tr in tlist)
+    n_eeg_trials = sum(len(tlist) for tlist in subj_trials_meta.values())
+    eeg_bank = torch.zeros((n_eeg_trials, max_t_eeg, 16), dtype=torch.float32, device=device)
+
+    audio_names = sorted({fn for tlist in subj_trials_meta.values() for tr in tlist for fn in (tr["fa"], tr["fb"])})
+    audio_id = {fn: i for i, fn in enumerate(audio_names)}
+    max_t_aud = max(gammatone_cache[fn].shape[-1] for fn in audio_names)
+    audio_bank = torch.zeros((len(audio_names), 17, max_t_aud), dtype=torch.float32, device=device)
+    for fn, aid in audio_id.items():
+        arr = gammatone_cache[fn].astype(np.float32)
+        audio_bank[aid, :, : arr.shape[-1]] = torch.from_numpy(arr).to(device, non_blocking=True)
+
+    bank_meta: Dict[str, List[Dict]] = {}
+    gid = 0
+    for sid, tlist in subj_trials_meta.items():
+        bank_meta[sid] = []
+        for tr in tlist:
+            ml = tr["min_len"]
+            eeg_bank[gid, :ml, :] = torch.from_numpy(tr["eeg"][:ml]).to(device, non_blocking=True)
+            bank_meta[sid].append({
+                "trial_index": tr["trial_index"],
+                "gid": gid,
+                "aid": audio_id[tr["fa"]],
+                "bid": audio_id[tr["fb"]],
+                "min_len": ml,
+                "dir": tr["dir"],
+                "eeg": tr["eeg"],
+                "ya": gammatone_cache[tr["fa"]].astype(np.float32)[:, :ml],
+                "yb": gammatone_cache[tr["fb"]].astype(np.float32)[:, :ml],
+            })
+            gid += 1
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return eeg_bank, audio_bank, bank_meta
+
+
+def _loso_gpu_worker(
+    gpu_id: int,
+    assigned_subjects: List[str],
+    all_subjects: List[str],
+    subj_trials: Dict[str, List[Dict]],
+    gammatone_cache: Dict[str, np.ndarray],
+    args_dict: Dict,
+    out_q,
+):
+    device = torch.device(f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu")
+    args = argparse.Namespace(**args_dict)
+    win_smp = int(args.window_sec * FS)
+    hop_smp = int(args.hop_sec * FS)
+
+    t_b0 = time.perf_counter()
+    eeg_bank, audio_bank, bank_meta = _build_gpu_banks(subj_trials, gammatone_cache, device)
+    bank_sec = round(time.perf_counter() - t_b0, 3)
+
+    for te_sid in assigned_subjects:
+        t_f0 = time.perf_counter()
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+        np.random.seed(args.seed)
+        random.seed(args.seed)
+
+        tr_trials, va_trials = [], []
+        for sid in all_subjects:
+            if sid == te_sid:
+                continue
+            for idx, tr in enumerate(bank_meta[sid]):
+                (va_trials if idx % 10 == 0 else tr_trials).append(tr)
+        te_sub = bank_meta[te_sid]
+        subject_test_data = {
+            te_sid: (
+                [t["eeg"] for t in te_sub], [t["ya"] for t in te_sub], [t["yb"] for t in te_sub], [t["dir"] for t in te_sub],
+                [], [], [], [],
+            )
+        }
+        empty = np.empty((0,))
+        fold_sum, _ = train_and_evaluate_split(
+            empty, empty, empty, empty, empty, empty, empty, empty,
+            subject_test_data, args, device,
+            gpu_bank_bundle={
+                "eeg_bank": eeg_bank,
+                "audio_bank": audio_bank,
+                "tr_trials": tr_trials,
+                "va_trials": va_trials,
+                "win_smp": win_smp,
+                "hop_smp": hop_smp,
+            },
+        )
+        fold_sec = round(time.perf_counter() - t_f0, 2)
+        prof = fold_sum.get("profile_timings", {})
+        prof["fold_total_sec"] = fold_sec
+        prof["bank_upload_sec"] = bank_sec
+        prof["gpu_id"] = gpu_id
+        print(f"  [LOSO GPU{gpu_id}] {te_sid:<3s} ({fold_sec:.1f}s) | T1={fold_sum['subject_accuracies'][te_sid]['tier1_zero_shot_5s']:.1f}% | Sticky={fold_sum['subject_accuracies'][te_sid]['tier4_sticky_gated_5s']:.1f}%")
+        out_q.put((te_sid, fold_sum["subject_accuracies"][te_sid], prof))
 
 
 def main():
@@ -194,6 +302,8 @@ def main():
     parser.add_argument("--gate-switch", type=float, default=0.20)
     parser.add_argument("--gate-maintain", type=float, default=0.08)
     parser.add_argument("--gate-step-sec", type=float, default=0.5)
+    parser.add_argument("--folds", type=str, default="all", help="Comma-separated subject IDs for LOSO (e.g. 'S1') or 'all'")
+    parser.add_argument("--profile", action="store_true", help="Print detailed stage timings, GPU/CPU/RAM metrics, and 18-fold estimate")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -214,15 +324,19 @@ def main():
         p for mp in eeg_files for t in range(60)
         for p in resolve_trial_audio_pair(mapping, audio_idx, mp.stem.upper(), t)[:2] if p is not None
     }, key=lambda x: x.name.lower())
+    t_aud0 = time.perf_counter()
     gammatone_cache = precompute_audio_cache_parallel(needed_wavs, args.output_root / "gammatone_17ch_cache", mode="17ch", audio_lowpass_hz=args.audio_lowpass, target_fs=int(TARGET_FS_HZ), n_jobs=min(4, os.cpu_count() or 2))
+    audio_cache_sec = round(time.perf_counter() - t_aud0, 2)
 
     eeg_cache_dir = args.output_root / "eeg_64hz_cache"
     print(f"[PREPROC] Preprocessing {len(eeg_files)} subjects in parallel for NeuroConformer-v4 (cache={eeg_cache_dir})...")
+    t_eeg0 = time.perf_counter()
     subj_trials: Dict[str, List[Dict]] = {}
     for sid, tlist in Parallel(n_jobs=min(4, os.cpu_count() or 2), prefer="threads")(
         delayed(prepare_subject_trials)(mp, mapping, audio_idx, gammatone_cache, args, eeg_cache_dir) for mp in eeg_files
     ):
         subj_trials[sid] = tlist
+    eeg_preproc_sec = round(time.perf_counter() - t_eeg0, 2)
 
     win_smp = int(args.window_sec * FS)
     hop_smp = int(args.hop_sec * FS)
@@ -250,27 +364,65 @@ def main():
             subject_test_data, args, device, save_ckpt_path=out_dir / f"neuroconformer_seed{args.seed}.pt",
         )
     else:
-        all_subj_res = {}
-        for te_sid in subjects:
-            tr_trials, va_trials = [], []
-            for sid in subjects:
-                if sid == te_sid:
-                    continue
-                for idx, tr in enumerate(subj_trials[sid]):
-                    (va_trials if idx % 10 == 0 else tr_trials).append(tr)
-            te_sub = subj_trials[te_sid]
-            subject_test_data = {
-                te_sid: (
-                    [t["eeg"] for t in te_sub], [t["ya"] for t in te_sub], [t["yb"] for t in te_sub], [t["dir"] for t in te_sub],
-                    [], [], [], [],
+        target_subjects = subjects if args.folds.strip().lower() == "all" else [s.strip().upper() for s in args.folds.split(",") if s.strip()]
+        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        n_workers = min(max(1, n_gpus), len(target_subjects))
+        args_dict = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+
+        t_loso0 = time.perf_counter()
+        all_subj_res: Dict[str, Dict] = {}
+        fold_profiles: Dict[str, Dict] = {}
+        if n_workers > 1:
+            ctx = mp.get_context("spawn")
+            q = ctx.Queue()
+            procs = []
+            for wid in range(n_workers):
+                assigned = target_subjects[wid::n_workers]
+                p = ctx.Process(
+                    target=_loso_gpu_worker,
+                    args=(wid, assigned, subjects, subj_trials, gammatone_cache, args_dict, q),
                 )
+                p.start()
+                procs.append(p)
+            for _ in range(len(target_subjects)):
+                te_sid, res_d, prof_d = q.get()
+                all_subj_res[te_sid] = res_d
+                fold_profiles[te_sid] = prof_d
+            for p in procs:
+                p.join()
+                if p.exitcode != 0:
+                    raise RuntimeError(f"LOSO GPU worker exited with code {p.exitcode}")
+        else:
+            q = queue.SimpleQueue()
+            _loso_gpu_worker(0, target_subjects, subjects, subj_trials, gammatone_cache, args_dict, q)
+            for _ in range(len(target_subjects)):
+                te_sid, res_d, prof_d = q.get()
+                all_subj_res[te_sid] = res_d
+                fold_profiles[te_sid] = prof_d
+
+        loso_wall_sec = round(time.perf_counter() - t_loso0, 2)
+        all_subj_res = {sid: all_subj_res[sid] for sid in target_subjects}
+        scalar_keys = [k for k, v in next(iter(all_subj_res.values())).items() if not isinstance(v, list)]
+        means = {k: round(float(np.mean([v[k] for v in all_subj_res.values()])), 2) for k in scalar_keys}
+        summary = {"split_mode": "loso", "folds": target_subjects, "means": means, "subject_accuracies": all_subj_res}
+
+        if args.profile or len(target_subjects) < len(subjects):
+            avg_fold_sec = float(np.mean([p["fold_total_sec"] for p in fold_profiles.values()]))
+            est_18_sec = (avg_fold_sec * len(subjects)) / max(1, n_workers) + audio_cache_sec + eeg_preproc_sec
+            prof_report = {
+                "audio_cache_sec": audio_cache_sec,
+                "eeg_preproc_sec": eeg_preproc_sec,
+                "loso_wall_sec": loso_wall_sec,
+                "n_gpus_used": n_workers,
+                "avg_fold_sec": round(avg_fold_sec, 2),
+                "estimated_18fold_total_sec": round(est_18_sec, 2),
+                "estimated_18fold_total_min": round(est_18_sec / 60.0, 2),
+                "process_rss_gb": round(psutil.Process().memory_info().rss / (1024 ** 3), 2),
+                "fold_profiles": fold_profiles,
             }
-            X_tr, YA_tr, YB_tr, D_tr = chunk_trials(tr_trials, win_smp, hop_smp)
-            X_va, YA_va, YB_va, D_va = chunk_trials(va_trials, win_smp, hop_smp)
-            fold_sum, _ = train_and_evaluate_split(X_tr, YA_tr, YB_tr, D_tr, X_va, YA_va, YB_va, D_va, subject_test_data, args, device)
-            all_subj_res[te_sid] = fold_sum["subject_accuracies"][te_sid]
-        means = {k: round(float(np.mean([v[k] for v in all_subj_res.values()])), 2) for k in next(iter(all_subj_res.values())).keys()}
-        summary = {"split_mode": "loso", "means": means, "subject_accuracies": all_subj_res}
+            (out_dir / "profile_report.json").write_text(json.dumps(prof_report, indent=2), encoding="utf-8")
+            print("\n=== EXPERIMENT 46 PROFILE REPORT ===")
+            print(json.dumps({k: v for k, v in prof_report.items() if k != "fold_profiles"}, indent=2))
 
     raw_preds = summary.pop("raw_window_predictions", [])
     if raw_preds:

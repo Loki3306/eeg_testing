@@ -65,13 +65,13 @@ def evaluate_windows(
     streaming_context: bool = False,
     control_mode: str = "true",
     seed: int = 44,
+    batch_size: int = 256,
 ):
     """
     Evaluates non-overlapping windows across held-out test trials against ground truth attended stream A.
     Supports negative controls: 'true', 'zero_eeg', 'shuffled_eeg_time', 'swap_ab'.
+    Batched with torch.inference_mode() to avoid batch_size=1 CUDA launch/sync stalls.
     """
-    total_wins = 0
-    correct_wins = 0.0
     rng = np.random.default_rng(seed)
 
     if isinstance(model, (list, tuple)):
@@ -82,41 +82,51 @@ def evaluate_windows(
     if adapter is not None:
         adapter.eval()
 
-    with torch.no_grad():
-        for eeg, ya, yb in zip(eeg_list, ya_list, yb_list):
-            t_len = min(len(eeg), ya.shape[-1], yb.shape[-1])
-            for s in range(0, t_len - window_samples + 1, window_samples):
-                e = s + window_samples
-                w_e = torch.from_numpy(eeg[s:e].T.copy()).unsqueeze(0).float().to(device)
-                w_a = torch.from_numpy(ya[:, s:e].copy()).unsqueeze(0).float().to(device)
-                w_b = torch.from_numpy(yb[:, s:e].copy()).unsqueeze(0).float().to(device)
+    win_e_all, win_a_all, win_b_all = [], [], []
+    for eeg, ya, yb in zip(eeg_list, ya_list, yb_list):
+        t_len = min(len(eeg), ya.shape[-1], yb.shape[-1])
+        for s in range(0, t_len - window_samples + 1, window_samples):
+            e = s + window_samples
+            w_e = eeg[s:e].T.copy()
+            w_a = ya[:, s:e].copy()
+            w_b = yb[:, s:e].copy()
+            if control_mode == "zero_eeg":
+                w_e.fill(0.0)
+            elif control_mode == "shuffled_eeg_time":
+                perm = rng.permutation(w_e.shape[-1])
+                w_e = w_e[:, perm]
+            elif control_mode == "swap_ab":
+                w_a, w_b = w_b, w_a
+            win_e_all.append(w_e)
+            win_a_all.append(w_a)
+            win_b_all.append(w_b)
 
-                if control_mode == "zero_eeg":
-                    w_e = torch.zeros_like(w_e)
-                elif control_mode == "shuffled_eeg_time":
-                    perm = torch.from_numpy(rng.permutation(w_e.shape[-1])).to(device)
-                    w_e = w_e[..., perm]
-                elif control_mode == "swap_ab":
-                    w_a, w_b = w_b, w_a
-
-                if adapter is not None:
-                    w_e = adapter(w_e)
-
-                if isinstance(model, (list, tuple)):
-                    deltas = [m(w_e, w_a, w_b)[0] for m in model]
-                    delta = torch.stack(deltas).mean(dim=0)
-                else:
-                    delta, _, _ = model(w_e, w_a, w_b)
-
-                val = delta.item()
-                if abs(val) < 1e-6:
-                    correct_wins += 0.5
-                elif val > 0.0:
-                    correct_wins += 1.0
-                total_wins += 1
-
+    total_wins = len(win_e_all)
     if total_wins == 0:
         return 50.0, 0
+
+    arr_e = np.stack(win_e_all, axis=0)
+    arr_a = np.stack(win_a_all, axis=0)
+    arr_b = np.stack(win_b_all, axis=0)
+
+    deltas_all = []
+    with torch.inference_mode():
+        for i in range(0, total_wins, batch_size):
+            sl = slice(i, i + batch_size)
+            w_e = torch.from_numpy(arr_e[sl]).float().to(device, non_blocking=True)
+            w_a = torch.from_numpy(arr_a[sl]).float().to(device, non_blocking=True)
+            w_b = torch.from_numpy(arr_b[sl]).float().to(device, non_blocking=True)
+            if adapter is not None:
+                w_e = adapter(w_e)
+            if isinstance(model, (list, tuple)):
+                deltas = [m(w_e, w_a, w_b)[0] for m in model]
+                delta = torch.stack(deltas).mean(dim=0)
+            else:
+                delta, _, _ = model(w_e, w_a, w_b)
+            deltas_all.append(delta.detach().cpu().numpy())
+
+    vals = np.concatenate(deltas_all, axis=0)
+    correct_wins = float(np.sum(np.where(np.abs(vals) < 1e-6, 0.5, (vals > 0.0).astype(np.float64))))
     return (correct_wins / total_wins) * 100.0, total_wins
 
 
@@ -298,7 +308,7 @@ def evaluate_streaming_trials(
     step_samples = int(step_sec * fs)
     trials_margins, trials_labels, trials_raw_eeg = [], [], []
 
-    with torch.no_grad():
+    with torch.inference_mode():
         for tr_idx, (eeg, ya, yb) in enumerate(zip(eeg_list, ya_list, yb_list)):
             t_len = min(len(eeg), ya.shape[-1], yb.shape[-1])
             cur_dir = dir_list[tr_idx] if dir_list is not None and tr_idx < len(dir_list) else 1.0
@@ -321,9 +331,9 @@ def evaluate_streaming_trials(
                 curr_start += step_samples
 
             if win_e:
-                t_e = torch.from_numpy(np.stack(win_e)).float().to(device)
-                t_a = torch.from_numpy(np.stack(win_a)).float().to(device)
-                t_b = torch.from_numpy(np.stack(win_b)).float().to(device)
+                t_e = torch.from_numpy(np.stack(win_e)).float().to(device, non_blocking=True)
+                t_a = torch.from_numpy(np.stack(win_a)).float().to(device, non_blocking=True)
+                t_b = torch.from_numpy(np.stack(win_b)).float().to(device, non_blocking=True)
                 if adapter is not None:
                     t_e = adapter(t_e)
                 if isinstance(model, (list, tuple)):
@@ -359,6 +369,33 @@ def load_checkpoint_into_model(model: nn.Module, ckpt_path: Path, device: torch.
     return len(missing), len(unexpected)
 
 
+def _build_bank_indices(trials: List[Dict], win_smp: int, hop_smp: int, device: torch.device):
+    gids, aids, bids, starts = [], [], [], []
+    for tr in trials:
+        for s in range(0, tr["min_len"] - win_smp + 1, hop_smp):
+            gids.append(tr["gid"])
+            aids.append(tr["aid"])
+            bids.append(tr["bid"])
+            starts.append(s)
+    if not gids:
+        empty = torch.empty(0, dtype=torch.long, device=device)
+        return empty, empty, empty, empty
+    return (
+        torch.tensor(gids, dtype=torch.long, device=device),
+        torch.tensor(aids, dtype=torch.long, device=device),
+        torch.tensor(bids, dtype=torch.long, device=device),
+        torch.tensor(starts, dtype=torch.long, device=device),
+    )
+
+
+def _gather_from_bank(eeg_bank, audio_bank, g_idx, a_idx, b_idx, s_idx, t_off):
+    t_idx = s_idx.unsqueeze(1) + t_off  # (B, T)
+    bx = eeg_bank[g_idx.unsqueeze(1), t_idx].permute(0, 2, 1).contiguous()
+    bya = audio_bank[a_idx.unsqueeze(1), :, t_idx].permute(0, 2, 1).contiguous()
+    byb = audio_bank[b_idx.unsqueeze(1), :, t_idx].permute(0, 2, 1).contiguous()
+    return bx, bya, byb
+
+
 def train_and_evaluate_split(
     X_tr: np.ndarray,
     YA_tr: np.ndarray,
@@ -372,10 +409,16 @@ def train_and_evaluate_split(
     args,
     device: torch.device,
     save_ckpt_path: Optional[Path] = None,
+    gpu_bank_bundle: Optional[Dict] = None,
 ) -> Tuple[Dict, Dict]:
     """Runs exact NeuroConformer-v4 training (or eval_only) and 4-tier evaluation + negative controls."""
-    actual_eeg_channels = X_tr.shape[1] if len(X_tr) > 0 else next(iter(subject_test_data.values()))[0][0].shape[-1]
-    audio_in_channels = YA_tr.shape[1] if len(YA_tr) > 0 else next(iter(subject_test_data.values()))[1][0].shape[0]
+    use_bank = gpu_bank_bundle is not None
+    if use_bank:
+        actual_eeg_channels = int(gpu_bank_bundle["eeg_bank"].shape[-1])
+        audio_in_channels = int(gpu_bank_bundle["audio_bank"].shape[1])
+    else:
+        actual_eeg_channels = X_tr.shape[1] if len(X_tr) > 0 else next(iter(subject_test_data.values()))[0][0].shape[-1]
+        audio_in_channels = YA_tr.shape[1] if len(YA_tr) > 0 else next(iter(subject_test_data.values()))[1][0].shape[0]
 
     model = MultiBandCATCNDecoder(
         eeg_channels=actual_eeg_channels,
@@ -398,23 +441,54 @@ def train_and_evaluate_split(
 
     best_val_acc, best_val_loss = 0.0, float("inf")
     best_weights = deepcopy(model.state_dict())
+    prof = {
+        "index_build_sec": 0.0,
+        "train_sec": 0.0,
+        "val_sec": 0.0,
+        "ckpt_save_sec": 0.0,
+        "eval_streaming_sec": 0.0,
+        "eval_sticky_sec": 0.0,
+        "eval_windows_sec": 0.0,
+        "epochs_run": 0,
+        "n_train_windows": 0,
+        "n_val_windows": 0,
+        "batches_per_epoch": 0,
+    }
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     if not args.eval_only:
-        train_ds = TensorDataset(
-            torch.from_numpy(X_tr).float(),
-            torch.from_numpy(YA_tr).float(),
-            torch.from_numpy(YB_tr).float(),
-            torch.from_numpy(DIR_tr).float(),
-        )
-        val_ds = TensorDataset(
-            torch.from_numpy(X_va).float(),
-            torch.from_numpy(YA_va).float(),
-            torch.from_numpy(YB_va).float(),
-            torch.from_numpy(DIR_va).float(),
-        )
         use_cuda = device.type == "cuda"
-        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2 if use_cuda else 0, pin_memory=use_cuda)
-        val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2 if use_cuda else 0, pin_memory=use_cuda)
+        if use_bank:
+            t_idx0 = time.perf_counter()
+            win_smp = int(gpu_bank_bundle["win_smp"])
+            hop_smp = int(gpu_bank_bundle["hop_smp"])
+            g_tr, a_tr, b_tr, s_tr = _build_bank_indices(gpu_bank_bundle["tr_trials"], win_smp, hop_smp, device)
+            g_va, a_va, b_va, s_va = _build_bank_indices(gpu_bank_bundle["va_trials"], win_smp, hop_smp, device)
+            t_off = torch.arange(win_smp, device=device).unsqueeze(0)
+            n_tr_tot, n_va_tot = len(g_tr), len(g_va)
+            prof["index_build_sec"] = round(time.perf_counter() - t_idx0, 4)
+            prof["n_train_windows"] = n_tr_tot
+            prof["n_val_windows"] = n_va_tot
+            prof["batches_per_epoch"] = (n_tr_tot + args.batch_size - 1) // args.batch_size
+        else:
+            train_ds = TensorDataset(
+                torch.from_numpy(X_tr).float(),
+                torch.from_numpy(YA_tr).float(),
+                torch.from_numpy(YB_tr).float(),
+                torch.from_numpy(DIR_tr).float(),
+            )
+            val_ds = TensorDataset(
+                torch.from_numpy(X_va).float(),
+                torch.from_numpy(YA_va).float(),
+                torch.from_numpy(YB_va).float(),
+                torch.from_numpy(DIR_va).float(),
+            )
+            train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2 if use_cuda else 0, pin_memory=use_cuda)
+            val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2 if use_cuda else 0, pin_memory=use_cuda)
+            prof["n_train_windows"] = len(train_ds)
+            prof["n_val_windows"] = len(val_ds)
+            prof["batches_per_epoch"] = len(train_loader)
 
         optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         if args.arch in ["conformer", "neuroconformer"] and args.epochs > 1:
@@ -424,26 +498,54 @@ def train_and_evaluate_split(
         else:
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
         scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
+        gen = torch.Generator(device=device)
+        gen.manual_seed(args.seed)
 
         epochs_no_improve = 0
         for epoch in range(1, args.epochs + 1):
             t_ep = time.time()
+            t_tr0 = time.perf_counter()
             model.train()
-            train_loss, train_correct, n_tr = 0.0, 0, 0
-            for bx, bya, byb, bdir in train_loader:
-                bx, bya, byb = bx.to(device, non_blocking=True), bya.to(device, non_blocking=True), byb.to(device, non_blocking=True)
+            tr_loss_t = torch.zeros((), device=device)
+            tr_corr_t = torch.zeros((), dtype=torch.long, device=device)
+            n_tr = 0
+
+            if use_bank:
+                perm = torch.randperm(n_tr_tot, generator=gen, device=device)
+                batch_iter = (
+                    _gather_from_bank(
+                        gpu_bank_bundle["eeg_bank"],
+                        gpu_bank_bundle["audio_bank"],
+                        g_tr[perm[b0:b0 + args.batch_size]],
+                        a_tr[perm[b0:b0 + args.batch_size]],
+                        b_tr[perm[b0:b0 + args.batch_size]],
+                        s_tr[perm[b0:b0 + args.batch_size]],
+                        t_off,
+                    )
+                    for b0 in range(0, n_tr_tot, args.batch_size)
+                )
+            else:
+                batch_iter = (
+                    (bx.to(device, non_blocking=True), bya.to(device, non_blocking=True), byb.to(device, non_blocking=True))
+                    for bx, bya, byb, _ in train_loader
+                )
+
+            for bx, bya, byb in batch_iter:
                 if args.subband_mask_prob > 0 and np.random.rand() < args.subband_mask_prob:
                     mb = np.random.randint(0, audio_in_channels)
-                    bya, byb = bya.clone(), byb.clone()
+                    if not use_bank:
+                        bya, byb = bya.clone(), byb.clone()
                     bya[:, mb, :], byb[:, mb, :] = 0.0, 0.0
                 if args.time_mask_prob > 0 and np.random.rand() < args.time_mask_prob:
                     t_ml = int(0.25 * FS)
                     t_s = np.random.randint(0, max(1, bx.size(-1) - t_ml))
-                    bya, byb = bya.clone(), byb.clone()
+                    if not use_bank:
+                        bya, byb = bya.clone(), byb.clone()
                     bya[:, :, t_s:t_s + t_ml], byb[:, :, t_s:t_s + t_ml] = 0.0, 0.0
                 if args.channel_mask_prob > 0 and np.random.rand() < args.channel_mask_prob:
                     mc = np.random.randint(0, bx.size(1))
-                    bx = bx.clone()
+                    if not use_bank:
+                        bx = bx.clone()
                     bx[:, mc, :] = 0.0
 
                 swap = torch.rand(bx.size(0), device=device) > 0.5
@@ -464,24 +566,55 @@ def train_and_evaluate_split(
                 scaler.step(optimizer)
                 scaler.update()
 
-                train_loss += loss.item() * bx.size(0)
-                train_correct += int(((target_sign * delta) > 0).sum().item())
+                tr_loss_t += loss.detach() * bx.size(0)
+                tr_corr_t += ((target_sign * delta.detach()) > 0).sum()
                 n_tr += bx.size(0)
 
+            train_loss = float(tr_loss_t.item())
+            train_correct = int(tr_corr_t.item())
+            prof["train_sec"] += time.perf_counter() - t_tr0
+
             scheduler.step()
+            t_va0 = time.perf_counter()
             model.eval()
-            val_loss, val_correct, n_va = 0.0, 0, 0
-            with torch.no_grad():
-                for bx, bya, byb, _ in val_loader:
-                    bx, bya, byb = bx.to(device, non_blocking=True), bya.to(device, non_blocking=True), byb.to(device, non_blocking=True)
+            va_loss_t = torch.zeros((), device=device)
+            va_corr_t = torch.zeros((), dtype=torch.long, device=device)
+            n_va = 0
+
+            if use_bank:
+                val_iter = (
+                    _gather_from_bank(
+                        gpu_bank_bundle["eeg_bank"],
+                        gpu_bank_bundle["audio_bank"],
+                        g_va[b0:b0 + args.batch_size],
+                        a_va[b0:b0 + args.batch_size],
+                        b_va[b0:b0 + args.batch_size],
+                        s_va[b0:b0 + args.batch_size],
+                        t_off,
+                    )
+                    for b0 in range(0, n_va_tot, args.batch_size)
+                )
+            else:
+                val_iter = (
+                    (bx.to(device, non_blocking=True), bya.to(device, non_blocking=True), byb.to(device, non_blocking=True))
+                    for bx, bya, byb, _ in val_loader
+                )
+
+            with torch.inference_mode():
+                for bx, bya, byb in val_iter:
                     with torch.amp.autocast("cuda", enabled=use_cuda):
                         delta, (_, _), _ = model(bx, bya, byb)
                         p_correct = torch.sigmoid(delta / args.loss_temp)
                         focal_w = torch.clamp(1.0 - p_correct, min=0.15, max=1.0)
                         v_loss = (focal_w * args.loss_temp * F.softplus((args.margin - delta) / args.loss_temp)).mean()
-                    val_loss += v_loss.item() * bx.size(0)
-                    val_correct += int((delta > 0).sum().item())
+                    va_loss_t += v_loss.detach() * bx.size(0)
+                    va_corr_t += (delta.detach() > 0).sum()
                     n_va += bx.size(0)
+
+            val_loss = float(va_loss_t.item())
+            val_correct = int(va_corr_t.item())
+            prof["val_sec"] += time.perf_counter() - t_va0
+            prof["epochs_run"] = epoch
 
             avg_va_loss = val_loss / max(1, n_va)
             va_acc = (val_correct / max(1, n_va)) * 100.0
@@ -491,8 +624,10 @@ def train_and_evaluate_split(
                 best_weights = deepcopy(model.state_dict())
                 epochs_no_improve = 0
                 if save_ckpt_path is not None:
+                    t_ck0 = time.perf_counter()
                     save_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
                     torch.save(best_weights, save_ckpt_path)
+                    prof["ckpt_save_sec"] += time.perf_counter() - t_ck0
             else:
                 epochs_no_improve += 1
 
@@ -511,6 +646,7 @@ def train_and_evaluate_split(
 
     subject_results = {}
     for sub_name, (te_eeg, te_ya, te_yb, te_dir, cal_eeg, cal_ya, cal_yb, cal_dir) in subject_test_data.items():
+        t_es0 = time.perf_counter()
         zs_margins, zs_labels, _ = evaluate_streaming_trials(
             model, None, te_eeg, te_ya, te_yb, dir_list=te_dir, spatial_weight=0.0,
             window_sec=args.window_sec, step_sec=args.gate_step_sec, fs=FS, device=device,
@@ -565,6 +701,7 @@ def train_and_evaluate_split(
         ]))
 
         t3_dec_list, t3_gains = [], []
+        t_st0 = time.perf_counter()
         for m_seq, eeg_trial in zip(ad_margins, ad_raw_eeg):
             gate = StickyHysteresisGate(
                 alpha=args.gate_alpha,
@@ -591,12 +728,16 @@ def train_and_evaluate_split(
             for d, l in zip(t3_dec_list, ad_labels)
         ]))
 
+        t_ew0 = time.perf_counter()
+        prof["eval_sticky_sec"] += t_ew0 - t_st0
+        prof["eval_streaming_sec"] += t_st0 - t_es0
         acc_5s_iso, _ = evaluate_windows(model, te_eeg, te_ya, te_yb, win_5s_smp, device, adapter=adapter, control_mode="true")
         acc_10s, _ = evaluate_windows(model, te_eeg, te_ya, te_yb, win_10s_smp, device, adapter=adapter, control_mode="true")
         acc_20s, _ = evaluate_windows(model, te_eeg, te_ya, te_yb, win_20s_smp, device, adapter=adapter, control_mode="true")
         acc_zero, _ = evaluate_windows(model, te_eeg, te_ya, te_yb, win_5s_smp, device, adapter=adapter, control_mode="zero_eeg")
         acc_shuf, _ = evaluate_windows(model, te_eeg, te_ya, te_yb, win_5s_smp, device, adapter=adapter, control_mode="shuffled_eeg_time")
         acc_swap, _ = evaluate_windows(model, te_eeg, te_ya, te_yb, win_5s_smp, device, adapter=adapter, control_mode="swap_ab")
+        prof["eval_windows_sec"] += time.perf_counter() - t_ew0
 
         # Symmetric 2AFC Precision / Recall / F1 / Confusion Matrix for Tier 2 (Adapted 5s)
         y_true_sym = np.concatenate([np.ones(len(flat_ad_m), dtype=int), np.zeros(len(flat_ad_m), dtype=int)])
@@ -656,5 +797,8 @@ def train_and_evaluate_split(
     total_cm = np.sum([np.array(v["confusion_matrix_5s"]) for v in subject_results.values()], axis=0).tolist()
     raw_rows = getattr(train_and_evaluate_split, "_raw_rows", [])
     train_and_evaluate_split._raw_rows = []
-    summary = {"best_val_acc": round(best_val_acc, 2), "means": means, "confusion_matrix_5s_total": total_cm, "subject_accuracies": subject_results, "raw_window_predictions": raw_rows}
+    prof["peak_gpu_mb"] = round(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0), 1) if device.type == "cuda" else 0.0
+    for k in ("index_build_sec", "train_sec", "val_sec", "ckpt_save_sec", "eval_streaming_sec", "eval_sticky_sec", "eval_windows_sec"):
+        prof[k] = round(prof[k], 3)
+    summary = {"best_val_acc": round(best_val_acc, 2), "means": means, "confusion_matrix_5s_total": total_cm, "subject_accuracies": subject_results, "raw_window_predictions": raw_rows, "profile_timings": prof}
     return summary, best_weights
