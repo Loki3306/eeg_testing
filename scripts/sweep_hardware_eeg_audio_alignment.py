@@ -112,8 +112,8 @@ def evaluate_offset_windows(
 
     gate = StickyHysteresisGate(alpha=0.85, threshold_switch=0.20, threshold_maintain=0.08, n_confirm=2)
     sq_mon = SignalQualityMonitor()
-    probs_att, preds_correct, confs, decs = [], [], [], []
 
+    we_list, wl_list, wr_list, is_art_list = [], [], [], []
     s = 0
     while s + win_smp <= T:
         e = s + win_smp
@@ -124,22 +124,29 @@ def evaluate_offset_windows(
         wr = r_sub[:, s:e]
         wl_n = (wl - wl.mean(axis=-1, keepdims=True)) / (wl.std(axis=-1, keepdims=True) + 1e-8)
         wr_n = (wr - wr.mean(axis=-1, keepdims=True)) / (wr.std(axis=-1, keepdims=True) + 1e-8)
+        we_list.append(we_n)
+        wl_list.append(wl_n)
+        wr_list.append(wr_n)
+        is_art_list.append(not sq["is_valid"])
+        s += step_smp
 
-        te = torch.from_numpy(we_n).unsqueeze(0).float().to(device)
-        tl = torch.from_numpy(wl_n).unsqueeze(0).float().to(device)
-        tr = torch.from_numpy(wr_n).unsqueeze(0).float().to(device)
-        delta, _, _ = model(te, tl, tr)
-        margin = float(delta.item())  # >0 predicts Left, <0 predicts Right
+    te = torch.from_numpy(np.stack(we_list)).float().to(device, non_blocking=True)
+    tl = torch.from_numpy(np.stack(wl_list)).float().to(device, non_blocking=True)
+    tr = torch.from_numpy(np.stack(wr_list)).float().to(device, non_blocking=True)
+    with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+        deltas, _, _ = model(te, tl, tr)
+    margins = deltas.float().cpu().numpy().tolist()
+
+    probs_att, preds_correct, confs, decs = [], [], [], []
+    for margin, is_art in zip(margins, is_art_list):
         prob_left = float(1.0 / (1.0 + np.exp(-np.clip(margin, -30.0, 30.0))))
         prob_att = prob_left if attended_side == "left" else (1.0 - prob_left)
         is_corr = (margin >= 0.0) if attended_side == "left" else (margin < 0.0)
-        g_out = gate.update(margin, is_artifact=not sq["is_valid"])
-
+        g_out = gate.update(float(margin), is_artifact=is_art)
         probs_att.append(prob_att)
         preds_correct.append(float(is_corr))
         confs.append(g_out["confidence"])
         decs.append(g_out["decision"])
-        s += step_smp
 
     switches = sum(1 for i in range(1, len(decs)) if decs[i] != decs[i - 1] and decs[i] in ("A", "B"))
     dur_min = max((len(decs) * step_sec) / 60.0, 1e-6)
@@ -349,6 +356,7 @@ def main():
             for off in offsets:
                 m = evaluate_offset_windows(model, eeg_12, left_17, right_17, side, float(off), w_sec, device)
                 sweep_rows.append({"trial_id": tid, "attention_side": side, "win_sec": w_sec, "offset_sec": float(off), **m})
+        print(f"  [SWEEP DONE] {tid} ({side}): acoustic_att={bl_l if side == 'left' else bl_r:+.2f}s", flush=True)
 
     sweep_df = pd.DataFrame(sweep_rows)
     pd.DataFrame(ac_rows).to_csv(args.output_dir / "stageA_acoustic_alignment.csv", index=False)
