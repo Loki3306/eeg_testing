@@ -254,6 +254,7 @@ def main():
         summary = {"split_mode": "loso", "means": means, "subject_accuracies": all_subj_res}
 
     (out_dir / "reproduction_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / "HISTORICAL_REPRODUCTION_RESULTS.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     pd.DataFrame.from_dict(summary["subject_accuracies"], orient="index").to_csv(out_dir / "reproduction_per_subject.csv")
     print("\n=== NEUROCONFORMER-V4 REPRODUCTION MEANS ===")
     print(json.dumps(summary["means"], indent=2))
