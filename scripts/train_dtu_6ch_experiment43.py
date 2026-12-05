@@ -13,11 +13,11 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import multiprocessing as mp
 import os
 import random
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -265,14 +265,15 @@ def train_fold(
     smoke_test: bool,
     device: torch.device,
     seed: int = 44,
+    hop_sec: float = 2.0,
 ) -> Tuple[Dict, Dict, List[Dict]]:
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
     use_cuda = device.type == "cuda"
 
-    g_tr, a_tr, b_tr, s_tr = build_window_indices(tr_trials, 5 * FS, 1 * FS, device)
-    g_va, a_va, b_va, s_va = build_window_indices(va_trials, 5 * FS, 1 * FS, device)
+    g_tr, a_tr, b_tr, s_tr = build_window_indices(tr_trials, 5 * FS, int(hop_sec * FS), device)
+    g_va, a_va, b_va, s_va = build_window_indices(va_trials, 5 * FS, int(hop_sec * FS), device)
     t_off = torch.arange(5 * FS, device=device).unsqueeze(0)
 
     model = SixChannelNeuroConformerDecoder(eeg_channels=12, audio_bands=17).to(device)
@@ -308,18 +309,21 @@ def train_fold(
             global_ep += 1
             model.train()
             perm = torch.randperm(n_tr, generator=gen, device=device)
-            tr_loss, tr_corr, tot_tr = 0.0, 0, 0
+            py_rng = np.random.default_rng(seed + global_ep)
+            tr_loss_t = torch.zeros((), device=device)
+            tr_corr_t = torch.zeros((), dtype=torch.long, device=device)
+            tot_tr = 0
             for b0 in range(0, n_tr, batch_size):
                 sel = perm[b0:b0 + batch_size]
                 bx, bya, byb = gather_6ch_batch(eeg_bank, audio_bank, g_tr[sel], a_tr[sel], b_tr[sel], s_tr[sel], t_off)
-                if torch.rand((), generator=gen, device=device).item() < 0.30:
-                    mb = int(torch.randint(0, bya.size(1), (1,), generator=gen, device=device).item())
+                if py_rng.random() < 0.30:
+                    mb = int(py_rng.integers(0, 17))
                     bya[:, mb, :], byb[:, mb, :] = 0.0, 0.0
-                if torch.rand((), generator=gen, device=device).item() < 0.25:
-                    ts = int(torch.randint(0, max(1, bx.size(-1) - 16), (1,), generator=gen, device=device).item())
+                if py_rng.random() < 0.25:
+                    ts = int(py_rng.integers(0, max(1, 5 * FS - 16)))
                     bya[:, :, ts:ts + 16], byb[:, :, ts:ts + 16] = 0.0, 0.0
-                if torch.rand((), generator=gen, device=device).item() < 0.25:
-                    mc = int(torch.randint(0, bx.size(1), (1,), generator=gen, device=device).item())
+                if py_rng.random() < 0.25:
+                    mc = int(py_rng.integers(0, 12))
                     bx[:, mc, :] = 0.0
                 swap = torch.rand(bx.size(0), generator=gen, device=device) > 0.5
                 c1 = torch.where(swap[:, None, None], byb, bya)
@@ -336,10 +340,11 @@ def train_fold(
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 scaler.step(opt)
                 scaler.update()
-                tr_loss += loss.item() * bx.size(0)
-                tr_corr += int(((tsign * delta) > 0).sum().item())
+                tr_loss_t += loss.detach() * bx.size(0)
+                tr_corr_t += ((tsign * delta.detach()) > 0).sum()
                 tot_tr += bx.size(0)
             sched.step()
+            tr_loss, tr_corr = float(tr_loss_t.item()), int(tr_corr_t.item())
 
             model.eval()
             va_loss, va_corr, tot_va = 0.0, 0, 0
@@ -426,15 +431,68 @@ def train_fold(
     return res, {k: v.detach().cpu() for k, v in best_weights.items()}, history
 
 
+def _gpu_worker_run(
+    gpu_id: int,
+    cfg_name: str,
+    task_items: List[Tuple[int, str]],
+    preproc_dir: Path,
+    audio_cache_dir: Path,
+    ckpt_8ch: Path,
+    batch_size: int,
+    patience: int,
+    smoke_test: bool,
+    hop_sec: float,
+) -> List[Tuple[str, Dict, Dict, List[Dict], float]]:
+    """GIL-free process worker pinned to cuda:{gpu_id} (or CPU)."""
+    dev = torch.device(f"cuda:{gpu_id}") if torch.cuda.is_available() else torch.device("cpu")
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+        torch.backends.cudnn.benchmark = True
+
+    audio_dict = {
+        p.name.replace("_17ch.npy", ".wav").lower(): np.load(p)
+        for p in sorted(audio_cache_dir.glob("*_17ch.npy"))
+    }
+    subj_trials = {}
+    for cp in sorted(preproc_dir.glob("*_6ch_db.npz"), key=lambda x: int(x.stem.split("_")[0][1:])):
+        sid = cp.stem.split("_")[0].upper()
+        npz = np.load(cp, allow_pickle=True)
+        meta = json.loads(str(npz["meta_json"]))
+        subj_trials[sid] = [
+            {"trial_index": m["trial_index"], "eeg": npz[f"eeg_{i}"], "fa": m["fa"], "fb": m["fb"], "min_len": m["min_len"]}
+            for i, m in enumerate(meta)
+        ]
+
+    eb, ab, idx_map = build_gpu_banks(subj_trials, audio_dict, dev)
+    del subj_trials, audio_dict
+    gc.collect()
+    subjects = sorted(idx_map.keys(), key=lambda s: int(s[1:]))
+    out = []
+    for fi, te_sid in task_items:
+        tr_trials, va_trials = [], []
+        for s in subjects:
+            if s == te_sid:
+                continue
+            for idx, tr in enumerate(idx_map[s]):
+                (va_trials if idx % 10 == 0 else tr_trials).append(tr)
+        tf0 = time.time()
+        res, weights, hist = train_fold(cfg_name, eb, ab, tr_trials, va_trials, idx_map[te_sid], ckpt_8ch, batch_size, patience, smoke_test, dev, seed=44 + fi, hop_sec=hop_sec)
+        dt = time.time() - tf0
+        print(f"  [{cfg_name} GPU{gpu_id}] {te_sid:3s} ({dt:4.1f}s): Val={res['best_val_acc']:5.1f}% | T1={res['tier1_5s']:5.1f}% | Leaky={res['leaky_5s']:5.1f}% | Sticky={res['sticky_5s']:5.1f}% ({res['sticky_fsw_per_min']:.2f}/m) | 10s={res['acc_10s']:5.1f}% | 20s={res['acc_20s']:5.1f}% | ShufEEG={res['ctrl_shuf_eeg']:5.1f}% | Zero={res['ctrl_zero_eeg']:5.1f}%", flush=True)
+        out.append((te_sid, res, weights, hist, dt))
+    return out
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Experiment 43: DTU 6-Ch NeuroConformer LOSO (GPU-Bank + Multi-GPU)")
+    parser = argparse.ArgumentParser(description="Experiment 43: DTU 6-Ch NeuroConformer LOSO (GPU-Bank + Multi-Process T4x2)")
     parser.add_argument("--eeg-root", type=Path, default=DTU_EEG_ROOT)
     parser.add_argument("--audio-root", type=Path, default=DTU_AUDIO_ROOT)
     parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
     parser.add_argument("--mapping-path", type=Path, default=AUDIO_MAPPING_PATH)
     parser.add_argument("--checkpoint-8ch", type=Path, default=REPO_ROOT / "checkpoints" / "hybrid_neuro_conformer_seed44.pt")
     parser.add_argument("--configs", type=str, nargs="+", default=["A_transfer_frozen", "B_partial_finetune", "C_scratch"])
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--hop-sec", type=float, default=2.0)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--subjects", type=str, nargs="+", default=None)
     parser.add_argument("--smoke-test", action="store_true", help="Fast end-to-end verification (S1 only, 2 epochs/config)")
@@ -442,13 +500,12 @@ def main():
 
     t0 = time.time()
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    devices = [torch.device(f"cuda:{i}") for i in range(n_gpus)] if n_gpus > 0 else [torch.device("cpu")]
-    if n_gpus > 0:
-        torch.backends.cudnn.benchmark = True
-    print(f"[COMPUTE] GPUs={n_gpus} ({[torch.cuda.get_device_name(i) for i in range(n_gpus)]}), CPUs={os.cpu_count()}")
+    print(f"[COMPUTE] GPUs={n_gpus} ({[torch.cuda.get_device_name(i) for i in range(n_gpus)]}), CPUs={os.cpu_count()} | batch_size={args.batch_size}, hop_sec={args.hop_sec}")
 
     out_dir = args.output_root / ("experiment43_6ch_dtu_smoke" if args.smoke_test else "experiment43_6ch_dtu")
     out_dir.mkdir(parents=True, exist_ok=True)
+    audio_cache_dir = args.output_root / "gammatone_17ch_cache"
+    preproc_dir = args.output_root / "dtu_6ch_preproc_cache"
 
     eeg_files = discover_dtu_subjects(args.eeg_root)
     mapping = load_audio_mapping(args.mapping_path)
@@ -457,52 +514,45 @@ def main():
         p for mp in eeg_files for t in range(60)
         for p in resolve_trial_audio_pair(mapping, audio_idx, mp.stem.upper(), t)[:2] if p is not None
     }, key=lambda x: x.name.lower())
-    gammatone_cache = precompute_audio_cache_parallel(needed_wavs, args.output_root / "gammatone_17ch_cache", mode="17ch", audio_lowpass_hz=8.0, target_fs=int(TARGET_FS_HZ), n_jobs=-1)
+    gammatone_cache = precompute_audio_cache_parallel(needed_wavs, audio_cache_dir, mode="17ch", audio_lowpass_hz=8.0, target_fs=int(TARGET_FS_HZ), n_jobs=-1)
     audio_lens = {k: v.shape[1] for k, v in gammatone_cache.items()}
-
-    print(f"[PREPROC] Loading/caching {len(eeg_files)} DTU subjects in parallel for {TARGET_CHANNELS}...")
-    preproc_dir = args.output_root / "dtu_6ch_preproc_cache"
-    subj_trials: Dict[str, List[Dict]] = {}
-    for sid, tlist in Parallel(n_jobs=min(4, os.cpu_count() or 2), prefer="threads")(
-        delayed(prepare_or_load_dtu_6ch_subject)(mp, mapping, audio_idx, audio_lens, preproc_dir) for mp in eeg_files
-    ):
-        subj_trials[sid] = tlist
-
-    # Upload contiguous GPU banks once per GPU (~192 MB VRAM each)
-    banks = [build_gpu_banks(subj_trials, gammatone_cache, dev) for dev in devices]
-    del subj_trials, gammatone_cache
+    del gammatone_cache
     gc.collect()
 
-    subjects = sorted(banks[0][2].keys(), key=lambda s: int(s[1:]))
+    print(f"[PREPROC] Loading/caching {len(eeg_files)} DTU subjects in parallel for {TARGET_CHANNELS}...")
+    all_sids = [
+        sid for sid, _ in Parallel(n_jobs=min(4, os.cpu_count() or 2), prefer="threads")(
+            delayed(prepare_or_load_dtu_6ch_subject)(mp, mapping, audio_idx, audio_lens, preproc_dir) for mp in eeg_files
+        )
+    ]
+
+    subjects = sorted(all_sids, key=lambda s: int(s[1:]))
     eval_subjects = ["S1"] if args.smoke_test else [s for s in subjects if not args.subjects or s in {x.upper() for x in args.subjects}]
+    tasks = list(enumerate(eval_subjects))
+    n_workers = min(max(1, n_gpus), len(tasks))
     all_summary, best_overall_val, best_overall_cfg, best_overall_weights = {}, -1.0, None, None
 
+    ctx = mp.get_context("spawn")
     for cfg_name in args.configs:
-        print(f"\n=== EXPERIMENT 43 ({'SMOKE' if args.smoke_test else 'FULL'}): {cfg_name} ({len(eval_subjects)} folds across {len(devices)} device(s)) ===")
+        print(f"\n=== EXPERIMENT 43 ({'SMOKE' if args.smoke_test else 'FULL'}): {cfg_name} ({len(tasks)} folds across {n_workers} process worker(s)) ===", flush=True)
         cfg_res, cfg_hist = {}, {}
 
-        def _run_subject(task):
-            fi, te_sid = task
-            gpu_slot = fi % len(devices)
-            dev = devices[gpu_slot]
-            eb, ab, idx_map = banks[gpu_slot]
-            tr_trials, va_trials = [], []
-            for s in subjects:
-                if s == te_sid:
-                    continue
-                for idx, tr in enumerate(idx_map[s]):
-                    (va_trials if idx % 10 == 0 else tr_trials).append(tr)
-            tf0 = time.time()
-            res, weights, hist = train_fold(cfg_name, eb, ab, tr_trials, va_trials, idx_map[te_sid], args.checkpoint_8ch, args.batch_size, args.patience, args.smoke_test, dev, seed=44 + fi)
-            return te_sid, res, weights, hist, time.time() - tf0
+        if n_workers <= 1:
+            results = _gpu_worker_run(0, cfg_name, tasks, preproc_dir, audio_cache_dir, args.checkpoint_8ch, args.batch_size, args.patience, args.smoke_test, args.hop_sec)
+        else:
+            shards = [tasks[i::n_workers] for i in range(n_workers)]
+            with ctx.Pool(processes=n_workers) as pool:
+                nested = pool.starmap(
+                    _gpu_worker_run,
+                    [(g, cfg_name, shards[g], preproc_dir, audio_cache_dir, args.checkpoint_8ch, args.batch_size, args.patience, args.smoke_test, args.hop_sec) for g in range(n_workers)],
+                )
+            results = [item for sub in nested for item in sub]
 
-        with ThreadPoolExecutor(max_workers=len(devices)) as ex:
-            for te_sid, res, weights, hist, dt in ex.map(_run_subject, list(enumerate(eval_subjects))):
-                cfg_res[te_sid] = res
-                cfg_hist[te_sid] = hist
-                print(f"  [{cfg_name}] {te_sid:3s} ({dt:4.1f}s): Val={res['best_val_acc']:5.1f}% | T1={res['tier1_5s']:5.1f}% | Leaky={res['leaky_5s']:5.1f}% | Sticky={res['sticky_5s']:5.1f}% ({res['sticky_fsw_per_min']:.2f}/m) | 10s={res['acc_10s']:5.1f}% | 20s={res['acc_20s']:5.1f}% | ShufEEG={res['ctrl_shuf_eeg']:5.1f}% | Zero={res['ctrl_zero_eeg']:5.1f}%", flush=True)
-                if res["best_val_acc"] > best_overall_val:
-                    best_overall_val, best_overall_cfg, best_overall_weights = res["best_val_acc"], cfg_name, weights
+        for te_sid, res, weights, hist, _ in results:
+            cfg_res[te_sid] = res
+            cfg_hist[te_sid] = hist
+            if res["best_val_acc"] > best_overall_val:
+                best_overall_val, best_overall_cfg, best_overall_weights = res["best_val_acc"], cfg_name, weights
 
         scalar_keys = [k for k, v in next(iter(cfg_res.values())).items() if not isinstance(v, list)]
         means = {k: round(float(np.mean([v[k] for v in cfg_res.values()])), 2) for k in scalar_keys}
