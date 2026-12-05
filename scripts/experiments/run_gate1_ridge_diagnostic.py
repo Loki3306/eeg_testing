@@ -185,6 +185,7 @@ def main():
     mapping = load_audio_mapping(args.mapping_path)
     block_report = identify_and_validate_story_blocks(mapping)
     (out_dir / "split_validation_report.json").write_text(json.dumps(block_report, indent=2), encoding="utf-8")
+    print(f"[1/5] Validated 18 subjects, {sum(v['n_blocks'] for v in block_report.values())} story blocks.", flush=True)
 
     eeg_files = discover_dtu_subjects(args.eeg_root)
     audio_idx = index_audio_files(args.audio_root)
@@ -195,7 +196,12 @@ def main():
 
     n_jobs = min(4, os.cpu_count() or 2)
     t_pre0 = time.perf_counter()
+    print(f"[2/5] Loading/caching {len(needed_wavs)} causal broadband audio envelopes...", flush=True)
     env_dict = precompute_strict_causal_envelope_cache(needed_wavs, args.cache_root / "audio_bbenv_64hz", n_jobs=n_jobs)
+    print(f"[2/5] Audio cache ready ({time.perf_counter() - t_pre0:.1f}s).", flush=True)
+
+    t_eeg0 = time.perf_counter()
+    print(f"[3/5] Preparing 6-ch physical uV EEG for {len(eeg_files)} subjects...", flush=True)
     prep_out = Parallel(n_jobs=n_jobs, prefer="threads")(
         delayed(prepare_subject_strict_6ch_uv)(
             mp_f, block_report[mp_f.stem.upper()], mapping, audio_idx, env_dict, args.cache_root / "eeg_6ch_uv_64hz", args.max_lag
@@ -203,21 +209,27 @@ def main():
         for mp_f in eeg_files
     )
     t_pre_sec = round(time.perf_counter() - t_pre0, 2)
+    print(f"[3/5] EEG prep ready ({time.perf_counter() - t_eeg0:.1f}s).", flush=True)
 
     subj_trials = {sid: trs for sid, trs, _ in prep_out}
     subj_sig_diag = {sid: d for sid, _, d in prep_out}
 
     t0 = time.perf_counter()
+    print("[4/5] Running LOSO (18 folds)...", flush=True)
     loso_res = run_loso_ridge_protocol(subj_trials, alphas=DEFAULT_ALPHAS, fs_hz=float(FS), max_lag_samples=args.max_lag, seed=args.seed)
     t_loso = round(time.perf_counter() - t0, 2)
+    print(f"[4/5] LOSO done ({t_loso}s).", flush=True)
 
     t0 = time.perf_counter()
+    print("[5/5] Running LOTO (1,080 folds)...", flush=True)
     loto_res = run_loto_ridge_protocol(subj_trials, alphas=DEFAULT_ALPHAS, fs_hz=float(FS), max_lag_samples=args.max_lag, seed=args.seed)
     t_loto = round(time.perf_counter() - t0, 2)
+    print(f"[5/5] LOTO done ({t_loto}s). Running LOBO (98 folds)...", flush=True)
 
     t0 = time.perf_counter()
     lobo_res = run_lobo_ridge_protocol(subj_trials, alphas=DEFAULT_ALPHAS, fs_hz=float(FS), max_lag_samples=args.max_lag, seed=args.seed)
     t_lobo = round(time.perf_counter() - t0, 2)
+    print(f"[5/5] LOBO done ({t_lobo}s). Computing bootstrap CIs...", flush=True)
 
     stats_summary = compute_subject_level_statistics(loso_res, loto_res, lobo_res, n_boot=10000, seed=args.seed)
     runtime_info = {
