@@ -248,6 +248,7 @@ def eval_batched_windows(
         per_trial_m.append(margins_flat[offset:offset + nw])
         per_trial_l.append(np.ones(nw, dtype=np.int64))
         offset += nw
+    assert offset == len(margins_flat), f"Window count mismatch: {offset} vs {len(margins_flat)}"
     return acc, per_trial_m, per_trial_l, margins_flat
 
 
@@ -311,6 +312,15 @@ def train_fold(
             for b0 in range(0, n_tr, batch_size):
                 sel = perm[b0:b0 + batch_size]
                 bx, bya, byb = gather_6ch_batch(eeg_bank, audio_bank, g_tr[sel], a_tr[sel], b_tr[sel], s_tr[sel], t_off)
+                if torch.rand((), generator=gen, device=device).item() < 0.30:
+                    mb = int(torch.randint(0, bya.size(1), (1,), generator=gen, device=device).item())
+                    bya[:, mb, :], byb[:, mb, :] = 0.0, 0.0
+                if torch.rand((), generator=gen, device=device).item() < 0.25:
+                    ts = int(torch.randint(0, max(1, bx.size(-1) - 16), (1,), generator=gen, device=device).item())
+                    bya[:, :, ts:ts + 16], byb[:, :, ts:ts + 16] = 0.0, 0.0
+                if torch.rand((), generator=gen, device=device).item() < 0.25:
+                    mc = int(torch.randint(0, bx.size(1), (1,), generator=gen, device=device).item())
+                    bx[:, mc, :] = 0.0
                 swap = torch.rand(bx.size(0), generator=gen, device=device) > 0.5
                 c1 = torch.where(swap[:, None, None], byb, bya)
                 c2 = torch.where(swap[:, None, None], bya, byb)
@@ -413,7 +423,7 @@ def train_fold(
         "ctrl_shuf_labels": round(ctrl_shuf_lab, 2),
         "ctrl_swap_ab": round(ctrl_swap, 2),
     }
-    return res, best_weights, history
+    return res, {k: v.detach().cpu() for k, v in best_weights.items()}, history
 
 
 def main():
